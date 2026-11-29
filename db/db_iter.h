@@ -125,21 +125,7 @@ class DBIter final : public Iterator {
   DBIter(const DBIter&) = delete;
   void operator=(const DBIter&) = delete;
 
-  ~DBIter() override {
-    ThreadStatus::OperationType cur_op_type =
-        ThreadStatusUtil::GetThreadOperation();
-    ThreadStatusUtil::SetThreadOperation(
-        ThreadStatus::OperationType::OP_UNKNOWN);
-    // Release pinned data if any
-    if (pinned_iters_mgr_.PinningEnabled()) {
-      pinned_iters_mgr_.ReleasePinnedData();
-    }
-    RecordTick(statistics_, NO_ITERATOR_DELETED);
-    ResetInternalKeysSkippedCounter();
-    local_stats_.BumpGlobalStatistics(statistics_);
-    iter_.DeleteIter(arena_mode_);
-    ThreadStatusUtil::SetThreadOperation(cur_op_type);
-  }
+  ~DBIter() override;
   void SetIter(InternalIterator* iter) {
     assert(iter_.iter() == nullptr);
     iter_.Set(iter);
@@ -176,12 +162,11 @@ class DBIter final : public Iterator {
   }
 
   Status status() const override {
-    if (status_.ok()) {
+    if (status_.ok() && !has_blob_scan_output_) {
       return iter_.status();
-    } else {
-      assert(!valid_);
-      return status_;
     }
+    assert(status_.ok() || !valid_);
+    return status_;
   }
   Slice timestamp() const override {
     assert(valid_);
@@ -216,7 +201,12 @@ class DBIter final : public Iterator {
     }
     iter_.SetRangeDelReadSeqno(s);
   }
-  void set_valid(bool v) { valid_ = v; }
+  void set_valid(bool v) {
+    valid_ = v;
+    if (!v) {
+      ResetBlobScan();
+    }
+  }
 
  private:
   // For all methods in this block:
@@ -243,6 +233,12 @@ class DBIter final : public Iterator {
   bool FindNextUserEntry(bool skipping_saved_key, const Slice* prefix);
   // Internal implementation of FindNextUserEntry().
   bool FindNextUserEntryInternal(bool skipping_saved_key, const Slice* prefix);
+  void AdvanceToNextEntry();
+  bool FindNextEntryForPrefix(bool skip_current);
+  void NextBlobScan();
+  void FillBlobScanBatch();
+  void ResetBlobScan();
+
   bool ParseKey(ParsedInternalKey* key);
   bool MergeValuesNewToOld();
 
@@ -427,6 +423,10 @@ class DBIter final : public Iterator {
   const Slice* const timestamp_ub_;
   const Slice* const timestamp_lb_;
   const size_t timestamp_size_;
+  struct BlobScanBatch;
+  std::unique_ptr<BlobScanBatch> blob_scan_;
+  bool collecting_blob_scan_ = false;
+  bool has_blob_scan_output_ = false;
   std::string saved_timestamp_;
 };
 

@@ -24,6 +24,7 @@ struct ImmutableOptions;
 class Status;
 class FilePrefetchBuffer;
 class Slice;
+class SystemClock;
 
 // BlobSource is a class that provides universal access to blobs, regardless of
 // whether they are in the blob cache, secondary cache, or (remote) storage.
@@ -71,7 +72,7 @@ class BlobSource {
   //  records.
   void MultiGetBlob(const ReadOptions& read_options,
                     autovector<BlobFileReadRequests>& blob_reqs,
-                    uint64_t* bytes_read);
+                    uint64_t* bytes_read, bool adaptive = false);
 
   // Read multiple blobs from the underlying cache or one blob file.
   //
@@ -92,7 +93,11 @@ class BlobSource {
   void MultiGetBlobFromOneFile(const ReadOptions& read_options,
                                uint64_t file_number, uint64_t file_size,
                                autovector<BlobReadRequest>& blob_reqs,
-                               uint64_t* bytes_read);
+                               uint64_t* bytes_read,
+                               size_t* cache_bytes_remaining = nullptr);
+
+  Status FinishBlobRead(const ReadOptions& read_options, BlobBatchRead* read,
+                        PinnableSlice* value);
 
   inline Status GetBlobFileReader(
       const ReadOptions& read_options, uint64_t blob_file_number,
@@ -122,6 +127,9 @@ class BlobSource {
                           std::unique_ptr<BlobContents>* blob,
                           CacheHandleGuard<BlobContents>* cached_blob) const;
 
+  Status PinBlob(const CacheKey& key, const ReadOptions& read_options,
+                 std::unique_ptr<BlobContents>* blob, PinnableSlice* value);
+
   static void PinCachedBlob(CacheHandleGuard<BlobContents>* cached_blob,
                             PinnableSlice* value);
 
@@ -144,6 +152,8 @@ class BlobSource {
   const std::string& db_session_id_;
 
   Statistics* statistics_;
+  SystemClock* clock_;
+  bool parallel_multi_read_;
 
   // A cache to store blob file reader.
   BlobFileCache* blob_file_cache_;

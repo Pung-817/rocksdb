@@ -3,6 +3,7 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include "db/blob/blob_log_format.h"
 #include "db/db_test_util.h"
 #include "port/stack_trace.h"
 #include "test_util/sync_point.h"
@@ -33,6 +34,41 @@ class DBBlobCorruptionTest : public DBTestBase {
     ASSERT_OK(test::CorruptFile(env_, fname, offset, bytes_to_corrupt));
   }
 };
+
+TEST_F(DBBlobCorruptionTest, AdaptiveScanReportsCorruptionInKeyOrder) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.blob_compression_type = kNoCompression;
+  Reopen(options);
+
+  const std::string value(4096, 'v');
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_OK(Put(Key(i), value));
+  }
+  ASSERT_OK(Flush());
+  Close();
+
+  const auto header = BlobLogRecord::kHeaderSize + Key(0).size();
+  const auto record_size = header + value.size();
+  Corrupt(kBlobFile, BlobLogHeader::kSize + 2 * record_size + header, 8);
+  Reopen(options);
+
+  ReadOptions ro;
+  ro.adaptive_blob_scan = true;
+  std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+  it->SeekToFirst();
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(it->key(), Key(0));
+  it->Next();
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(it->key(), Key(1));
+  ASSERT_EQ(it->value(), value);
+  ASSERT_OK(it->status());
+  it->Next();
+  ASSERT_FALSE(it->Valid());
+  ASSERT_TRUE(it->status().IsCorruption());
+}
 
 TEST_F(DBBlobCorruptionTest, VerifyWholeBlobFileChecksum) {
   Options options = GetDefaultOptions();

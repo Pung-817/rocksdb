@@ -9,10 +9,12 @@
 
 #include "db/db_iter.h"
 
+#include <deque>
 #include <iostream>
 #include <limits>
 #include <string>
 
+#include "db/blob/blob_read_batch.h"
 #include "db/dbformat.h"
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
@@ -36,6 +38,25 @@
 #include "util/user_comparator_wrapper.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+struct DBIter::BlobScanBatch {
+  struct Entry {
+    std::string key;
+    std::string inline_value;
+    BlobBatchRead blob;
+    uint64_t write_time = 0;
+    bool is_blob = false;
+  };
+
+  enum class Resume { kAdvance, kCurrent, kEnd };
+
+  explicit BlobScanBatch(const ReadOptions& options) : read_options(options) {}
+
+  ReadOptions read_options;
+  std::deque<Entry> entries;
+  Resume resume = Resume::kAdvance;
+  Status end_status;
+};
 
 DBIter::DBIter(Env* _env, const ReadOptions& read_options,
                const ImmutableOptions& ioptions,
@@ -83,6 +104,14 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
       timestamp_ub_(read_options.timestamp),
       timestamp_lb_(read_options.iter_start_ts),
       timestamp_size_(timestamp_ub_ ? timestamp_ub_->size() : 0) {
+  if (read_options.adaptive_blob_scan && version_ &&
+      !version_->storage_info()->GetBlobFiles().empty() && !expose_blob_index &&
+      !read_options.tailing && !read_options.pin_data &&
+      !read_options.timestamp && !read_options.iter_start_ts &&
+      !read_callback && !read_options.table_filter &&
+      read_options.max_skippable_internal_keys == 0) {
+    blob_scan_ = std::make_unique<BlobScanBatch>(read_options);
+  }
   RecordTick(statistics_, NO_ITERATOR_CREATED);
   if (pin_thru_lifetime_) {
     pinned_iters_mgr_.StartPinning();
@@ -93,6 +122,22 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
   status_.PermitUncheckedError();
   assert(timestamp_size_ ==
          user_comparator_.user_comparator()->timestamp_size());
+}
+
+DBIter::~DBIter() {
+  ResetBlobScan();
+  ThreadStatus::OperationType cur_op_type =
+      ThreadStatusUtil::GetThreadOperation();
+  ThreadStatusUtil::SetThreadOperation(ThreadStatus::OperationType::OP_UNKNOWN);
+  // Release pinned data if any
+  if (pinned_iters_mgr_.PinningEnabled()) {
+    pinned_iters_mgr_.ReleasePinnedData();
+  }
+  RecordTick(statistics_, NO_ITERATOR_DELETED);
+  ResetInternalKeysSkippedCounter();
+  local_stats_.BumpGlobalStatistics(statistics_);
+  iter_.DeleteIter(arena_mode_);
+  ThreadStatusUtil::SetThreadOperation(cur_op_type);
 }
 
 Status DBIter::GetProperty(std::string prop_name, std::string* prop) {
@@ -137,49 +182,160 @@ void DBIter::Next() {
 
   PERF_COUNTER_ADD(iter_next_count, 1);
   PERF_CPU_TIMER_GUARD(iter_next_cpu_nanos, clock_);
-  // Release temporarily pinned blocks from last operation
+  const bool batch =
+      blob_scan_ &&
+      (has_blob_scan_output_ ||
+       (is_blob_ && direction_ == kForward && !current_entry_is_merged_));
   ReleaseTempPinnedData();
   ResetBlobValue();
   ResetValueAndColumns();
   local_stats_.skip_count_ += num_internal_keys_skipped_;
   local_stats_.skip_count_--;
   num_internal_keys_skipped_ = 0;
+
+  if (batch) {
+    NextBlobScan();
+  } else {
+    AdvanceToNextEntry();
+  }
+
+  local_stats_.next_count_++;
+  if (statistics_ != nullptr && valid_) {
+    local_stats_.next_found_count_++;
+    local_stats_.bytes_read_ += key().size() + value().size();
+  }
+}
+
+bool DBIter::FindNextEntryForPrefix(bool skip_current) {
+  ClearSavedValue();
+  if (prefix_same_as_start_) {
+    const Slice prefix = prefix_.GetUserKey();
+    return FindNextUserEntry(skip_current, &prefix);
+  }
+  return FindNextUserEntry(skip_current, nullptr);
+}
+
+void DBIter::AdvanceToNextEntry() {
   bool ok = true;
   if (direction_ == kReverse) {
     is_key_seqnum_zero_ = false;
-    if (!ReverseToForward()) {
-      ok = false;
-    }
+    ok = ReverseToForward();
   } else if (!current_entry_is_merged_) {
-    // If the current value is not a merge, the iter position is the
-    // current key, which is already returned. We can safely issue a
-    // Next() without checking the current key.
-    // If the current key is a merge, very likely iter already points
-    // to the next internal position.
     assert(iter_.Valid());
     iter_.Next();
     PERF_COUNTER_ADD(internal_key_skipped_count, 1);
   }
-
-  local_stats_.next_count_++;
   if (ok && iter_.Valid()) {
-    ClearSavedValue();
-
-    if (prefix_same_as_start_) {
-      assert(prefix_extractor_ != nullptr);
-      const Slice prefix = prefix_.GetUserKey();
-      FindNextUserEntry(true /* skipping the current user key */, &prefix);
-    } else {
-      FindNextUserEntry(true /* skipping the current user key */, nullptr);
-    }
+    FindNextEntryForPrefix(/*skip_current=*/true);
   } else {
     is_key_seqnum_zero_ = false;
     valid_ = false;
   }
-  if (statistics_ != nullptr && valid_) {
-    local_stats_.next_found_count_++;
-    local_stats_.bytes_read_ += (key().size() + value().size());
+}
+
+void DBIter::ResetBlobScan() {
+  if (blob_scan_) {
+    blob_scan_->entries.clear();
+    blob_scan_->end_status.PermitUncheckedError();
+    blob_scan_->end_status = Status::OK();
+    has_blob_scan_output_ = false;
   }
+}
+
+void DBIter::FillBlobScanBatch() {
+  auto& batch = *blob_scan_;
+  batch.resume = BlobScanBatch::Resume::kAdvance;
+  collecting_blob_scan_ = true;
+  std::vector<BlobBatchRead*> reads;
+  size_t bytes = 0;
+  while (batch.entries.size() < kBlobReadBatchSize) {
+    ResetBlobValue();
+    ResetValueAndColumns();
+    AdvanceToNextEntry();
+    if (!valid_) {
+      if (batch.resume != BlobScanBatch::Resume::kCurrent) {
+        batch.resume = BlobScanBatch::Resume::kEnd;
+        batch.end_status = status();
+      }
+      break;
+    }
+
+    const Slice user_key = saved_key_.GetUserKey();
+    BlobBatchRead blob;
+    blob.key = user_key;
+    uint64_t size = user_key.size() + value_.size();
+    if (is_blob_) {
+      blob.status = blob.index.DecodeFrom(value_);
+      if (blob.status.ok() && !blob.index.IsInlined() && !blob.index.HasTTL()) {
+        size += blob.RecordSize();
+      }
+    }
+    if (size > kBlobReadBatchBytes - bytes) {
+      batch.resume = BlobScanBatch::Resume::kCurrent;
+      break;
+    }
+
+    auto& entry = batch.entries.emplace_back();
+    entry.key = user_key.ToString();
+    entry.is_blob = is_blob_;
+    entry.write_time = saved_write_unix_time_;
+    if (is_blob_) {
+      entry.blob = std::move(blob);
+      entry.blob.key = entry.key;
+      reads.push_back(&entry.blob);
+    } else {
+      entry.inline_value = value_.ToString();
+    }
+    bytes += static_cast<size_t>(size);
+  }
+  collecting_blob_scan_ = false;
+  ResetBlobValue();
+  ResetValueAndColumns();
+  status_ = Status::OK();
+  version_->ReadBlobBatch(batch.read_options, reads);
+}
+
+void DBIter::NextBlobScan() {
+  auto& batch = *blob_scan_;
+  if (has_blob_scan_output_) {
+    batch.entries.pop_front();
+    has_blob_scan_output_ = false;
+  } else {
+    batch.resume = BlobScanBatch::Resume::kAdvance;
+  }
+
+  if (batch.entries.empty() &&
+      batch.resume == BlobScanBatch::Resume::kAdvance) {
+    FillBlobScanBatch();
+  }
+  if (batch.entries.empty()) {
+    if (batch.resume == BlobScanBatch::Resume::kCurrent) {
+      FindNextEntryForPrefix(/*skip_current=*/false);
+    } else {
+      status_ = std::move(batch.end_status);
+      valid_ = false;
+    }
+    return;
+  }
+
+  auto& entry = batch.entries.front();
+  saved_key_.SetUserKey(entry.key);
+  saved_write_unix_time_ = entry.write_time;
+  if (entry.is_blob) {
+    status_ =
+        version_->FinishBlobRead(batch.read_options, &entry.blob, &blob_value_);
+    if (!status_.ok()) {
+      ResetBlobScan();
+      valid_ = false;
+      return;
+    }
+    is_blob_ = true;
+    SetValueAndColumnsFromPlain(blob_value_);
+  } else {
+    SetValueAndColumnsFromPlain(entry.inline_value);
+  }
+  valid_ = true;
+  has_blob_scan_output_ = true;
 }
 
 bool DBIter::SetBlobValueIfNeeded(const Slice& user_key,
@@ -373,6 +529,12 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
                CompareKeyForSkip(ikey_.user_key, saved_key_.GetUserKey()) > 0);
         num_skipped = 0;
         reseek_done = false;
+        if (collecting_blob_scan_ &&
+            (ikey_.type == kTypeMerge || ikey_.type == kTypeWideColumnEntity)) {
+          blob_scan_->resume = BlobScanBatch::Resume::kCurrent;
+          valid_ = false;
+          return false;
+        }
         switch (ikey_.type) {
           case kTypeDeletion:
           case kTypeDeletionWithTimestamp:
@@ -407,6 +569,13 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
             }
 
             if (ikey_.type == kTypeBlobIndex) {
+              if (collecting_blob_scan_) {
+                is_blob_ = true;
+                saved_write_unix_time_ = iter_.write_unix_time();
+                SetValueAndColumnsFromPlain(iter_.value());
+                valid_ = true;
+                return true;
+              }
               if (!SetBlobValueIfNeeded(ikey_.user_key, iter_.value())) {
                 return false;
               }
@@ -679,6 +848,16 @@ void DBIter::Prev() {
   ResetBlobValue();
   ResetValueAndColumns();
   ResetInternalKeysSkippedCounter();
+  if (has_blob_scan_output_) {
+    const std::string anchor = key().ToString();
+    ResetBlobScan();
+    SetSavedKeyToSeekTarget(anchor);
+    iter_.Seek(saved_key_.GetInternalKey());
+    if (!iter_.status().ok()) {
+      valid_ = false;
+      return;
+    }
+  }
   bool ok = true;
   if (direction_ == kForward) {
     if (!ReverseToBackward()) {
@@ -1516,6 +1695,7 @@ void DBIter::Seek(const Slice& target) {
         .PermitUncheckedError();
   }
 
+  ResetBlobScan();
   status_ = Status::OK();
   ReleaseTempPinnedData();
   ResetBlobValue();
@@ -1592,6 +1772,7 @@ void DBIter::SeekForPrev(const Slice& target) {
         .PermitUncheckedError();
   }
 
+  ResetBlobScan();
   status_ = Status::OK();
   ReleaseTempPinnedData();
   ResetBlobValue();
@@ -1650,6 +1831,7 @@ void DBIter::SeekToFirst() {
   if (!expect_total_order_inner_iter()) {
     max_skip_ = std::numeric_limits<uint64_t>::max();
   }
+  ResetBlobScan();
   status_ = Status::OK();
   // if iterator is empty, this status_ could be unchecked.
   status_.PermitUncheckedError();
@@ -1713,6 +1895,7 @@ void DBIter::SeekToLast() {
   if (!expect_total_order_inner_iter()) {
     max_skip_ = std::numeric_limits<uint64_t>::max();
   }
+  ResetBlobScan();
   status_ = Status::OK();
   // if iterator is empty, this status_ could be unchecked.
   status_.PermitUncheckedError();

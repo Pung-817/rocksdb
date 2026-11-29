@@ -5,6 +5,8 @@
 
 #include "db/blob/blob_file_reader.h"
 
+#include <limits>
+
 #include <cassert>
 #include <string>
 
@@ -407,8 +409,9 @@ TEST_F(BlobFileReaderTest, CreateReaderAndGetBlob) {
         BlobReadRequest(key_refs[0], blob_offsets[0], blob_sizes[0],
                         kNoCompression, nullptr, statuses_buf.data());
     requests_buf[1] =
-        BlobReadRequest(key_refs[1], blob_offsets[1], blob_sizes[1] + 1,
-                        kNoCompression, nullptr, &statuses_buf[1]);
+        BlobReadRequest(key_refs[1], blob_offsets[1],
+                        std::numeric_limits<size_t>::max(), kNoCompression,
+                        nullptr, &statuses_buf[1]);
     requests_buf[2] =
         BlobReadRequest(key_refs[2], blob_offsets[2], blob_sizes[2],
                         kNoCompression, nullptr, &statuses_buf[2]);

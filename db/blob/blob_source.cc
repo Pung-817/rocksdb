@@ -13,6 +13,8 @@
 #include "db/blob/blob_contents.h"
 #include "db/blob/blob_file_reader.h"
 #include "db/blob/blob_log_format.h"
+#include "db/blob/blob_read_batch.h"
+#include "file/file_util.h"
 #include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
 #include "table/get_context.h"
@@ -27,6 +29,9 @@ BlobSource::BlobSource(const ImmutableOptions* immutable_options,
     : db_id_(db_id),
       db_session_id_(db_session_id),
       statistics_(immutable_options->statistics.get()),
+      clock_(immutable_options->clock),
+      parallel_multi_read_(CheckFSFeatureSupport(immutable_options->fs.get(),
+                                                 FSSupportedOps::kAsyncIO)),
       blob_file_cache_(blob_file_cache),
       blob_cache_(immutable_options->blob_cache),
       lowest_used_cache_tier_(immutable_options->lowest_used_cache_tier) {
@@ -154,6 +159,22 @@ Status BlobSource::InsertEntryIntoCache(const Slice& key, BlobContents* value,
                                 lowest_used_cache_tier_);
 }
 
+Status BlobSource::PinBlob(const CacheKey& key, const ReadOptions& read_options,
+                           std::unique_ptr<BlobContents>* blob,
+                           PinnableSlice* value) {
+  if (blob_cache_ && read_options.fill_cache) {
+    CacheHandleGuard<BlobContents> handle;
+    Status status = PutBlobIntoCache(key.AsSlice(), blob, &handle);
+    if (!status.ok()) {
+      return status;
+    }
+    PinCachedBlob(&handle, value);
+  } else {
+    PinOwnedBlob(blob, value);
+  }
+  return Status::OK();
+}
+
 Status BlobSource::GetBlob(const ReadOptions& read_options,
                            const Slice& user_key, uint64_t file_number,
                            uint64_t offset, uint64_t file_size,
@@ -238,48 +259,40 @@ Status BlobSource::GetBlob(const ReadOptions& read_options,
     }
   }
 
-  if (blob_cache_ && read_options.fill_cache) {
-    // If filling cache is allowed and a cache is configured, try to put the
-    // blob to the cache.
-    Slice key = cache_key.AsSlice();
-    s = PutBlobIntoCache(key, &blob_contents, &blob_handle);
-    if (!s.ok()) {
-      return s;
-    }
-
-    PinCachedBlob(&blob_handle, value);
-  } else {
-    PinOwnedBlob(&blob_contents, value);
-  }
-
-  assert(s.ok());
-  return s;
+  return PinBlob(cache_key, read_options, &blob_contents, value);
 }
 
 void BlobSource::MultiGetBlob(const ReadOptions& read_options,
                               autovector<BlobFileReadRequests>& blob_reqs,
-                              uint64_t* bytes_read) {
-  assert(blob_reqs.size() > 0);
+                              uint64_t* bytes_read, bool adaptive) {
+  assert(!blob_reqs.empty());
 
-  uint64_t total_bytes_read = 0;
-  uint64_t bytes_read_in_file = 0;
-
-  for (auto& [file_number, file_size, blob_reqs_in_file] : blob_reqs) {
-    // sort blob_reqs_in_file by file offset.
-    std::sort(
-        blob_reqs_in_file.begin(), blob_reqs_in_file.end(),
-        [](const BlobReadRequest& lhs, const BlobReadRequest& rhs) -> bool {
-          return lhs.offset < rhs.offset;
-        });
-
-    MultiGetBlobFromOneFile(read_options, file_number, file_size,
-                            blob_reqs_in_file, &bytes_read_in_file);
-
-    total_bytes_read += bytes_read_in_file;
+  std::vector<uint64_t> file_bytes(blob_reqs.size());
+  const auto read = [&](size_t i) {
+    auto& [file_number, file_size, file_reqs] = blob_reqs[i];
+    if (!adaptive) {
+      std::sort(file_reqs.begin(), file_reqs.end(),
+                [](const BlobReadRequest& lhs, const BlobReadRequest& rhs) {
+                  return lhs.offset < rhs.offset;
+                });
+    }
+    size_t cache_bytes = kBlobReadBatchCacheBytes / blob_reqs.size();
+    MultiGetBlobFromOneFile(read_options, file_number, file_size, file_reqs,
+                            &file_bytes[i], adaptive ? &cache_bytes : nullptr);
+  };
+  if (adaptive) {
+    RunBlobReads(blob_reqs.size(), read);
+  } else {
+    for (size_t i = 0; i < blob_reqs.size(); ++i) {
+      read(i);
+    }
   }
 
   if (bytes_read) {
-    *bytes_read = total_bytes_read;
+    *bytes_read = 0;
+    for (uint64_t bytes : file_bytes) {
+      *bytes_read += bytes;
+    }
   }
 }
 
@@ -287,14 +300,16 @@ void BlobSource::MultiGetBlobFromOneFile(const ReadOptions& read_options,
                                          uint64_t file_number,
                                          uint64_t /*file_size*/,
                                          autovector<BlobReadRequest>& blob_reqs,
-                                         uint64_t* bytes_read) {
+                                         uint64_t* bytes_read,
+                                         size_t* cache_bytes_remaining) {
   const size_t num_blobs = blob_reqs.size();
   assert(num_blobs > 0);
   assert(num_blobs <= MultiGetContext::MAX_BATCH_SIZE);
 
 #ifndef NDEBUG
   for (size_t i = 0; i < num_blobs - 1; ++i) {
-    assert(blob_reqs[i].offset <= blob_reqs[i + 1].offset);
+    assert(cache_bytes_remaining ||
+           blob_reqs[i].offset <= blob_reqs[i + 1].offset);
   }
 #endif  // !NDEBUG
 
@@ -319,7 +334,15 @@ void BlobSource::MultiGetBlobFromOneFile(const ReadOptions& read_options,
         assert(req.status);
         *req.status = s;
 
-        PinCachedBlob(&blob_handle, req.result);
+        if (req.batch_read != nullptr &&
+            blob_handle.GetValue()->size() > *cache_bytes_remaining) {
+          req.batch_read->read_on_demand = true;
+        } else {
+          if (req.batch_read != nullptr) {
+            *cache_bytes_remaining -= blob_handle.GetValue()->size();
+          }
+          PinCachedBlob(&blob_handle, req.result);
+        }
 
         // Update the counter for the number of valid blobs read from the cache.
         ++cached_blob_count;
@@ -333,6 +356,9 @@ void BlobSource::MultiGetBlobFromOneFile(const ReadOptions& read_options,
                 : 0;
         assert(req.offset >= adjustment);
         total_bytes += req.len + adjustment;
+        if (req.batch_read != nullptr) {
+          req.batch_read->bytes_read = req.len + adjustment;
+        }
         cache_hit_mask |= (Mask{1} << i);  // cache hit
       }
     }
@@ -393,34 +419,22 @@ void BlobSource::MultiGetBlobFromOneFile(const ReadOptions& read_options,
             ? blob_cache_.get()->memory_allocator()
             : nullptr;
 
+    const bool adaptive = cache_bytes_remaining != nullptr;
     blob_file_reader.GetValue()->MultiGetBlob(read_options, allocator,
-                                              _blob_reqs, &_bytes_read);
+                                              _blob_reqs, &_bytes_read,
+                                              adaptive, parallel_multi_read_);
 
-    if (blob_cache_ && read_options.fill_cache) {
-      // If filling cache is allowed and a cache is configured, try to put
-      // the blob(s) to the cache.
-      for (auto& [req, blob_contents] : _blob_reqs) {
-        assert(req);
-
-        if (req->status->ok()) {
-          CacheHandleGuard<BlobContents> blob_handle;
-          const CacheKey cache_key = base_cache_key.WithOffset(req->offset);
-          const Slice key = cache_key.AsSlice();
-          s = PutBlobIntoCache(key, &blob_contents, &blob_handle);
-          if (!s.ok()) {
-            *req->status = s;
-          } else {
-            PinCachedBlob(&blob_handle, req->result);
-          }
-        }
+    if (adaptive) {
+      if (bytes_read) {
+        *bytes_read = total_bytes + _bytes_read;
       }
-    } else {
-      for (auto& [req, blob_contents] : _blob_reqs) {
-        assert(req);
+      return;
+    }
 
-        if (req->status->ok()) {
-          PinOwnedBlob(&blob_contents, req->result);
-        }
+    for (auto& [req, contents] : _blob_reqs) {
+      if (req->status->ok()) {
+        *req->status = PinBlob(base_cache_key.WithOffset(req->offset),
+                               read_options, &contents, req->result);
       }
     }
 
@@ -429,6 +443,33 @@ void BlobSource::MultiGetBlobFromOneFile(const ReadOptions& read_options,
       *bytes_read = total_bytes;
     }
   }
+}
+
+Status BlobSource::FinishBlobRead(const ReadOptions& read_options,
+                                  BlobBatchRead* read, PinnableSlice* value) {
+  const BlobIndex& index = read->index;
+  if (read->read_on_demand) {
+    return GetBlob(read_options, read->key, index.file_number(), index.offset(),
+                   /*file_size=*/0, index.size(), index.compression(), nullptr,
+                   value, &read->bytes_read);
+  }
+  if (!read->storage) {
+    *value = std::move(read->cached);
+    return Status::OK();
+  }
+
+  MemoryAllocator* allocator = blob_cache_ && read_options.fill_cache
+                                   ? blob_cache_.get()->memory_allocator()
+                                   : nullptr;
+  std::unique_ptr<BlobContents> contents;
+  Status status = BlobFileReader::UncompressBlobIfNeeded(
+      read->payload, index.compression(), allocator, clock_, statistics_,
+      &contents);
+  if (!status.ok()) {
+    return status;
+  }
+  return PinBlob(GetCacheKey(index.file_number(), 0, index.offset()),
+                 read_options, &contents, value);
 }
 
 bool BlobSource::TEST_BlobInCache(uint64_t file_number, uint64_t file_size,

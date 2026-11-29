@@ -1746,6 +1746,9 @@ struct ReadOptions {
   // return 1.
   bool pin_data = false;
 
+  // Batch Blob reads during forward iteration.
+  bool adaptive_blob_scan = false;
+
   // For iterators, RocksDB does auto-readahead on noticing more than two
   // sequential reads for a table file if user doesn't provide readahead_size.
   // The readahead starts at 8KB and doubles on every additional read upto

@@ -24,6 +24,7 @@
 #include "db/blob/blob_file_cache.h"
 #include "db/blob/blob_file_reader.h"
 #include "db/blob/blob_log_format.h"
+#include "db/blob/blob_read_batch.h"
 #include "db/blob/blob_source.h"
 #include "db/compaction/compaction.h"
 #include "db/compaction/file_pri.h"
@@ -2288,6 +2289,50 @@ Status Version::GetBlob(const ReadOptions& read_options, const Slice& user_key,
       blob_index.compression(), prefetch_buffer, value, bytes_read);
 
   return s;
+}
+
+void Version::ReadBlobBatch(const ReadOptions& read_options,
+                            const std::vector<BlobBatchRead*>& reads) const {
+  autovector<BlobFileReadRequests> files;
+  std::unordered_map<uint64_t, size_t> file_slots;
+  for (BlobBatchRead* read : reads) {
+    if (!read->status.ok()) {
+      continue;
+    }
+    const auto& index = read->index;
+    if (index.IsInlined() || index.HasTTL()) {
+      read->status = Status::Corruption("Unexpected TTL/inlined blob index");
+      continue;
+    }
+    const uint64_t file_number = index.file_number();
+    auto slot = file_slots.find(file_number);
+    if (slot == file_slots.end()) {
+      auto meta = storage_info_.GetBlobFileMetaData(file_number);
+      if (!meta) {
+        read->status = Status::Corruption("Invalid blob file number");
+        continue;
+      }
+      slot = file_slots.emplace(file_number, files.size()).first;
+      files.emplace_back(file_number, meta->GetBlobFileSize(),
+                         autovector<BlobReadRequest>());
+    }
+    auto& requests = std::get<2>(files[slot->second]);
+    requests.emplace_back(read->key, index.offset(), index.size(),
+                          index.compression(), &read->cached, &read->status);
+    requests.back().batch_read = read;
+  }
+  if (!files.empty()) {
+    blob_source_->MultiGetBlob(read_options, files, nullptr, /*adaptive=*/true);
+  }
+}
+
+Status Version::FinishBlobRead(const ReadOptions& read_options,
+                               BlobBatchRead* read,
+                               PinnableSlice* value) const {
+  if (!read->status.ok()) {
+    return read->status;
+  }
+  return blob_source_->FinishBlobRead(read_options, read, value);
 }
 
 void Version::MultiGetBlob(

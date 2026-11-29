@@ -24,6 +24,138 @@ class DBBlobBasicTest : public DBTestBase {
       : DBTestBase("db_blob_basic_test", /* env_do_fsync */ false) {}
 };
 
+TEST_F(DBBlobBasicTest, AdaptiveScanReadWindows) {
+  for (int stride : {1, 2, 3}) {
+    SCOPED_TRACE(stride);
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.enable_blob_files = true;
+    options.min_blob_size = 1024;
+    options.blob_compression_type = kNoCompression;
+    const size_t value_size = stride == 2 ? 2048 : 4096;
+    DestroyAndReopen(options);
+
+    for (int i = 0; i <= 32 * stride; ++i) {
+      ASSERT_OK(Put(Key(i), std::string(value_size, 'a' + i % 26)));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 1; i < 32 * stride; ++i) {
+      if (i % stride != 0) {
+        ASSERT_OK(Delete(Key(i)));
+      }
+    }
+    const Snapshot* snapshot = db_->GetSnapshot();
+    ReadOptions ro;
+    ro.snapshot = snapshot;
+    ro.adaptive_blob_scan = true;
+    std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+
+    size_t windows = 0;
+    size_t maximum_window = 0;
+    auto* sync = SyncPoint::GetInstance();
+    sync->SetCallBack("BlobFileReader::AdaptiveRead:Windows", [&](void* arg) {
+      const auto& reads = *static_cast<std::vector<FSReadRequest>*>(arg);
+      windows += reads.size();
+      for (const auto& read : reads) {
+        maximum_window = std::max(maximum_window, read.len);
+      }
+    });
+    sync->EnableProcessing();
+    it->SeekToFirst();
+    for (int i = 0; i <= 32 * stride; i += stride) {
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(it->key(), Key(i));
+      ASSERT_EQ(it->value(), std::string(value_size, 'a' + i % 26));
+      it->Next();
+    }
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+
+    if (stride == 1) {
+      ASSERT_EQ(windows, 1);
+      ASSERT_GT(maximum_window, 64 * 1024);
+    } else if (stride == 2) {
+      ASSERT_GT(windows, 1);
+      ASSERT_LT(windows, 32);
+      ASSERT_LE(maximum_window, 64 * 1024);
+    } else {
+      ASSERT_EQ(windows, 32);
+      ASSERT_LT(maximum_window, 8192);
+    }
+
+    it->SeekToFirst();
+    it->Next();
+    it->Next();
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->key(), Key(2 * stride));
+    it->Prev();
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->key(), Key(stride));
+    it->Next();
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->key(), Key(2 * stride));
+    it.reset();
+    db_->ReleaseSnapshot(snapshot);
+  }
+}
+
+TEST_F(DBBlobBasicTest, AdaptiveScanMixedValuesAndRefresh) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.disable_auto_compactions = true;
+  options.min_blob_size = 100;
+  options.blob_cache = NewLRUCache(2 << 20);
+  if (Snappy_Supported()) {
+    options.blob_compression_type = kSnappyCompression;
+  }
+  Reopen(options);
+  const std::string large(1024, 'v');
+  for (int i = 0; i < 80; ++i) {
+    ASSERT_OK(Put(Key(i), i % 2 == 0 ? large : "inline"));
+  }
+  ASSERT_OK(Flush());
+
+  ReadOptions ro;
+  std::string upper_key = Key(73);
+  const Slice upper(upper_key);
+  ro.iterate_upper_bound = &upper;
+  ro.adaptive_blob_scan = true;
+  std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+  it->SeekToFirst();
+  for (int i = 0; i < 73; ++i) {
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->key(), Key(i));
+    ASSERT_EQ(it->value(), i % 2 == 0 ? large : "inline");
+    it->Next();
+  }
+  ASSERT_FALSE(it->Valid());
+  ASSERT_OK(it->status());
+
+  it->SeekToFirst();
+  it->Next();
+  ASSERT_TRUE(it->Valid());
+  ASSERT_OK(Put(Key(2), "new"));
+  ASSERT_OK(Flush());
+  it->Next();
+  ASSERT_EQ(it->key(), Key(2));
+  ASSERT_EQ(it->value(), large);
+  ASSERT_OK(it->Refresh());
+  it->Seek(Key(2));
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(it->value(), "new");
+
+  ro.read_tier = kBlockCacheTier;
+  it.reset(db_->NewIterator(ro));
+  it->SeekToFirst();
+  ASSERT_TRUE(it->Valid());
+  it->Next();
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(it->value(), "inline");
+}
+
 TEST_F(DBBlobBasicTest, GetBlob) {
   Options options = GetDefaultOptions();
   options.enable_blob_files = true;
