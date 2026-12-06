@@ -1305,6 +1305,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       sub_compact->compaction, compaction_filter, shutting_down_,
       db_options_.info_log, full_history_ts_low, preserve_time_min_seqno_,
       preclude_last_level_min_seqno_);
+  c_iter->ConfigureBlobGCReadBatch();
   c_iter->SeekToFirst();
 
   // Assign range delete aggregator to the target output level, which makes sure
@@ -1390,6 +1391,10 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       c_iter->HasNumInputEntryScanned();
   sub_compact->compaction_job_stats.num_input_records =
       c_iter->NumInputEntryScanned();
+  RecordTick(stats_, BLOB_DB_GC_BATCHES, c_iter_stats.num_blob_batches);
+  RecordTick(stats_, BLOB_DB_GC_PREFETCH_BUFFER_BYTES,
+             c_iter->FinishBlobReadAhead());
+  RecordTick(stats_, BLOB_DB_GC_IO_WAIT_NANOS, c_iter_stats.blob_io_wait_nanos);
   sub_compact->compaction_job_stats.num_blobs_read =
       c_iter_stats.num_blobs_read;
   sub_compact->compaction_job_stats.total_blob_bytes_read =

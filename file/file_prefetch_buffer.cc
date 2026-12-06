@@ -670,6 +670,21 @@ Status FilePrefetchBuffer::PrefetchInternal(const IOOptions& opts,
   return s;
 }
 
+bool FilePrefetchBuffer::IsCompactionRangeResident(uint64_t offset,
+                                                   size_t n) const {
+  if (bufs_.empty()) {
+    return false;
+  }
+  const auto* buffer = bufs_.front();
+  const size_t size = buffer->buffer_.CurrentSize();
+  return offset >= buffer->offset_ && n <= size &&
+         offset - buffer->offset_ <= size - n;
+}
+
+size_t FilePrefetchBuffer::CompactionBufferCapacity() const {
+  return bufs_.empty() ? 0 : bufs_.front()->buffer_.Capacity();
+}
+
 bool FilePrefetchBuffer::TryReadFromCache(const IOOptions& opts,
                                           RandomAccessFileReader* reader,
                                           uint64_t offset, size_t n,

@@ -153,6 +153,9 @@ struct MutableCFOptions {
         blob_garbage_collection_force_threshold(
             options.blob_garbage_collection_force_threshold),
         blob_compaction_readahead_size(options.blob_compaction_readahead_size),
+        blob_gc_batch_entries(options.blob_gc_batch_entries),
+        blob_gc_prefetch_buffer_bytes(options.blob_gc_prefetch_buffer_bytes),
+        measure_blob_gc_io_wait(options.measure_blob_gc_io_wait),
         blob_file_starting_level(options.blob_file_starting_level),
         prepopulate_blob_cache(options.prepopulate_blob_cache),
         max_sequential_skip_in_iterations(
@@ -211,6 +214,9 @@ struct MutableCFOptions {
         blob_garbage_collection_age_cutoff(0.0),
         blob_garbage_collection_force_threshold(0.0),
         blob_compaction_readahead_size(0),
+        blob_gc_batch_entries(0),
+        blob_gc_prefetch_buffer_bytes(0),
+        measure_blob_gc_io_wait(false),
         blob_file_starting_level(0),
         prepopulate_blob_cache(PrepopulateBlobCache::kDisable),
         max_sequential_skip_in_iterations(0),
@@ -299,6 +305,9 @@ struct MutableCFOptions {
   double blob_garbage_collection_age_cutoff;
   double blob_garbage_collection_force_threshold;
   uint64_t blob_compaction_readahead_size;
+  uint64_t blob_gc_batch_entries;
+  uint64_t blob_gc_prefetch_buffer_bytes;
+  bool measure_blob_gc_io_wait;
   int blob_file_starting_level;
   PrepopulateBlobCache prepopulate_blob_cache;
 

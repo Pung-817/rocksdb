@@ -9,15 +9,31 @@ namespace ROCKSDB_NAMESPACE {
 
 FilePrefetchBuffer* PrefetchBufferCollection::GetOrCreatePrefetchBuffer(
     uint64_t file_number) {
-  auto& prefetch_buffer = prefetch_buffers_[file_number];
-  if (!prefetch_buffer) {
-    ReadaheadParams readahead_params;
-    readahead_params.initial_readahead_size = readahead_size_;
-    readahead_params.max_readahead_size = readahead_size_;
-    prefetch_buffer.reset(new FilePrefetchBuffer(readahead_params));
+  auto it = prefetch_buffers_.find(file_number);
+  if (it != prefetch_buffers_.end()) {
+    return it->second.get();
   }
+  if (prefetch_buffers_.size() >= max_files_) {
+    return nullptr;
+  }
+  ReadaheadParams params;
+  params.initial_readahead_size = readahead_size_;
+  params.max_readahead_size = readahead_size_;
+  auto buffer = std::make_unique<FilePrefetchBuffer>(params);
+  if (bounded_) {
+    buffer->SetBoundedCompactionBuffer();
+  }
+  auto* result = buffer.get();
+  prefetch_buffers_.emplace(file_number, std::move(buffer));
+  return result;
+}
 
-  return prefetch_buffer.get();
+uint64_t PrefetchBufferCollection::AllocatedBytes() const {
+  uint64_t bytes = 0;
+  for (const auto& item : prefetch_buffers_) {
+    bytes += item.second->CompactionBufferCapacity();
+  }
+  return bytes;
 }
 
 }  // namespace ROCKSDB_NAMESPACE

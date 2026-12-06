@@ -25,6 +25,7 @@ class Slice;
 class FilePrefetchBuffer;
 class BlobContents;
 class Statistics;
+class BlobSource;
 
 class BlobFileReader {
  public:
@@ -50,18 +51,21 @@ class BlobFileReader {
                  std::unique_ptr<BlobContents>* result,
                  uint64_t* bytes_read) const;
 
-  // offsets must be sorted in ascending order by caller.
+  // Non-adaptive callers pass requests in ascending Value offset order.
   void MultiGetBlob(
       const ReadOptions& read_options, MemoryAllocator* allocator,
       autovector<std::pair<BlobReadRequest*, std::unique_ptr<BlobContents>>>&
           blob_reqs,
-      uint64_t* bytes_read) const;
+      uint64_t* bytes_read, bool adaptive = false,
+      bool parallel_multi_read = false) const;
 
   CompressionType GetCompressionType() const { return compression_type_; }
 
   uint64_t GetFileSize() const { return file_size_; }
 
  private:
+  friend class BlobSource;
+
   BlobFileReader(std::unique_ptr<RandomAccessFileReader>&& file_reader,
                  uint64_t file_size, CompressionType compression_type,
                  SystemClock* clock, Statistics* statistics);

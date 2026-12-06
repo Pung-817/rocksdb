@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <mutex>
 
+#include "db/blob/blob_scan_study.h"
 #include "file/file_util.h"
 #include "monitoring/histogram.h"
 #include "monitoring/iostats_context_imp.h"
@@ -120,6 +121,14 @@ IOStatus RandomAccessFileReader::Read(const IOOptions& opts, uint64_t offset,
     scratch[0]++;
   }
 
+  const auto& study = BlobScanStudy::Get();
+  const auto read_file = [&](uint64_t off, size_t size, Slice* out, char* dest) {
+    if (study.track_reads || study.profile) {
+      BlobScanStudyRead timing(Slice(file_name()).ends_with(".blob"));
+      return file_->Read(off, size, opts, out, dest, nullptr);
+    }
+    return file_->Read(off, size, opts, out, dest, nullptr);
+  };
   IOStatus io_s;
   uint64_t elapsed = 0;
   size_t alignment = file_->GetRequiredBufferAlignment();
@@ -174,8 +183,8 @@ IOStatus RandomAccessFileReader::Read(const IOOptions& opts, uint64_t offset,
           // one iteration of this loop, so we don't need to check and adjust
           // the opts.timeout before calling file_->Read
           assert(!opts.timeout.count() || allowed == read_size);
-          io_s = file_->Read(aligned_offset + buf.CurrentSize(), allowed, opts,
-                             &tmp, buf.Destination(), nullptr);
+          io_s = read_file(aligned_offset + buf.CurrentSize(), allowed, &tmp,
+                           buf.Destination());
         }
         if (ShouldNotifyListeners()) {
           auto finish_ts = FileOperationInfo::FinishNow();
@@ -236,8 +245,7 @@ IOStatus RandomAccessFileReader::Read(const IOOptions& opts, uint64_t offset,
           // one iteration of this loop, so we don't need to check and adjust
           // the opts.timeout before calling file_->Read
           assert(!opts.timeout.count() || allowed == n);
-          io_s = file_->Read(offset + pos, allowed, opts, &tmp_result,
-                             scratch + pos, nullptr);
+          io_s = read_file(offset + pos, allowed, &tmp_result, scratch + pos);
         }
         if (ShouldNotifyListeners()) {
           auto finish_ts = FileOperationInfo::FinishNow();

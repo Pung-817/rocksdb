@@ -954,6 +954,19 @@ struct AdvancedColumnFamilyOptions {
   // Dynamically changeable through the SetOptions() API
   uint64_t blob_compaction_readahead_size = 0;
 
+  // Experimental. Maximum entries in each of the two GC Blob read batches.
+  // Zero keeps the regular Blob read path. Complex compactions use that path
+  // regardless of this value. The reader also enforces a byte limit.
+  uint64_t blob_gc_batch_entries = 0;
+
+  // Experimental limit on retained per-file GC readahead buffers per
+  // subcompaction. With GC batching enabled, use those buffers on the read
+  // workers as well. Zero keeps the previous read paths and limits.
+  uint64_t blob_gc_prefetch_buffer_bytes = 0;
+
+  // Measure the compaction thread's off-CPU time in Blob fetch/wait calls.
+  bool measure_blob_gc_io_wait = false;
+
   // Enable blob files starting from a certain LSM tree level.
   //
   // For certain use cases that have a mix of short-lived and long-lived values,

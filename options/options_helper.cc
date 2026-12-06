@@ -257,6 +257,10 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
       moptions.blob_garbage_collection_force_threshold;
   cf_opts->blob_compaction_readahead_size =
       moptions.blob_compaction_readahead_size;
+  cf_opts->blob_gc_batch_entries = moptions.blob_gc_batch_entries;
+  cf_opts->blob_gc_prefetch_buffer_bytes =
+      moptions.blob_gc_prefetch_buffer_bytes;
+  cf_opts->measure_blob_gc_io_wait = moptions.measure_blob_gc_io_wait;
   cf_opts->blob_file_starting_level = moptions.blob_file_starting_level;
   cf_opts->prepopulate_blob_cache = moptions.prepopulate_blob_cache;
 

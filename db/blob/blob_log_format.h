@@ -154,11 +154,11 @@ inline bool IsValidBlobOffset(uint64_t value_offset, uint64_t key_size,
     return false;
   }
 
-  if (value_offset + value_size + BlobLogFooter::kSize > file_size) {
+  if (file_size < BlobLogFooter::kSize ||
+      value_offset > file_size - BlobLogFooter::kSize) {
     return false;
   }
-
-  return true;
+  return value_size <= file_size - BlobLogFooter::kSize - value_offset;
 }
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -1746,6 +1746,22 @@ struct ReadOptions {
   // return 1.
   bool pin_data = false;
 
+  // Batch Blob reads during forward iteration.
+  bool adaptive_blob_scan = false;
+
+  enum class BlobScanBatchMode { kFixed, kProgressive, kRolling, kSliding };
+  BlobScanBatchMode blob_scan_batch_mode = BlobScanBatchMode::kFixed;
+  // Maximum entries per batch, or in flight for kSliding, up to 4096.
+  size_t blob_scan_batch_entries = 32;
+  // Per-iterator reservation for speculative Blob reads, including retained
+  // buffers and keys. The current demand Value follows normal read limits.
+  size_t blob_scan_buffer_bytes = 8 * 1024 * 1024;
+  bool measure_blob_scan_wait = false;
+  bool blob_scan_worker_loop = true;
+  bool blob_scan_pin_key = true;
+  enum class BlobScanDecode { kAllocate, kReuse, kWorker, kOwned };
+  BlobScanDecode blob_scan_decode = BlobScanDecode::kReuse;
+
   // For iterators, RocksDB does auto-readahead on noticing more than two
   // sequential reads for a table file if user doesn't provide readahead_size.
   // The readahead starts at 8KB and doubles on every additional read upto

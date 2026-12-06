@@ -67,6 +67,8 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+struct BlobBatchRead;
+
 namespace log {
 class Writer;
 }
@@ -929,6 +931,13 @@ class Version {
   };
 
   using BlobReadContexts = std::vector<BlobReadContext>;
+  void ReadBlobBatch(const ReadOptions& read_options,
+                     const std::vector<BlobBatchRead*>& reads,
+                     const std::atomic<bool>* cancelled = nullptr) const;
+  Status FinishBlobRead(const ReadOptions& read_options, BlobBatchRead* read,
+                        PinnableSlice* value) const;
+  bool HasBlobCache() const;
+
   void MultiGetBlob(const ReadOptions& read_options, MultiGetRange& range,
                     std::unordered_map<uint64_t, BlobReadContexts>& blob_ctxs);
 

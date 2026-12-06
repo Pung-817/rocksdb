@@ -9,10 +9,12 @@
 
 #include "db/db_iter.h"
 
+#include <deque>
 #include <iostream>
 #include <limits>
 #include <string>
 
+#include "db/blob/batch_blob_reader.h"
 #include "db/dbformat.h"
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
@@ -31,11 +33,237 @@
 #include "table/internal_iterator.h"
 #include "table/iterator_wrapper.h"
 #include "trace_replay/trace_replay.h"
+#include "util/compression.h"
 #include "util/mutexlock.h"
 #include "util/string_util.h"
 #include "util/user_comparator_wrapper.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+struct DBIter::BlobScanBatch {
+  struct Entry {
+    std::string key;
+    std::string inline_value;
+    BlobBatchRead blob;
+    uint64_t write_time = 0;
+    bool is_blob = false;
+  };
+
+  struct Slot : Entry {
+    BlobScanBatch* owner = nullptr;
+    std::atomic<bool> ready{false};
+  };
+
+  struct Submission {
+    explicit Submission(BlobScanBatch* batch) : owner(batch) {}
+    ~Submission() {
+      // Release buffers before returning their reservation to the producer.
+      slots.clear();
+      owner->reserved.fetch_sub(charge, std::memory_order_relaxed);
+      BlobScanStudy::Get().Release(charge);
+    }
+    BlobScanBatch* const owner;
+    size_t charge = 0;
+    std::deque<Slot> slots;
+  };
+
+  enum class Resume { kAdvance, kCurrent, kBudget, kEnd };
+
+  BlobScanBatch(const Version* input_version, const ReadOptions& read_options)
+      : reader(input_version, read_options),
+        version(input_version),
+        options(read_options),
+        mode(read_options.blob_scan_batch_mode),
+        capacity(std::clamp<size_t>(read_options.blob_scan_batch_entries, 1,
+                                    BatchBlobReader::kMaxScanEntries)),
+        budget(read_options.blob_scan_buffer_bytes),
+        use_decode_buffers(mode == ReadOptions::BlobScanBatchMode::kSliding &&
+                           !input_version->HasBlobCache() &&
+                           read_options.blob_scan_decode !=
+                               ReadOptions::BlobScanDecode::kAllocate),
+        decode_limit(use_decode_buffers
+                         ? std::min<size_t>(budget / 16, 256 * 1024)
+                         : 0) {
+    ResetWindow();
+  }
+
+  ~BlobScanBatch() {
+    BlobScanStudy::Get().Release(decode_capacity);
+  }
+
+  void ResetWindow() {
+    window = mode == ReadOptions::BlobScanBatchMode::kFixed ||
+                     !BlobScanStudy::Get().progressive_window
+                 ? capacity
+                 : std::min<size_t>(4, capacity);
+  }
+
+  static void Complete(void* arg) {
+    auto& slot = *static_cast<Slot*>(arg);
+    if (slot.ready.load(std::memory_order_relaxed)) {
+      return;
+    }
+    auto& batch = *slot.owner;
+    if (batch.use_decode_buffers && batch.options.blob_scan_decode ==
+                                        ReadOptions::BlobScanDecode::kWorker) {
+      batch.Decode(slot.blob, true);
+    }
+    slot.ready.store(true);
+    // The consumer publishes its wait target before rechecking readiness.
+    if (batch.waiting.load() == &slot) {
+      std::lock_guard<std::mutex> lock(batch.mutex);
+      batch.ready.notify_one();
+    }
+  }
+
+  Slice Decode(BlobBatchRead& blob, bool worker) {
+    if (!blob.status.ok() || !blob.storage) {
+      return {};
+    }
+    if (blob.index.compression() == kNoCompression) {
+      return blob.payload;
+    }
+#ifdef SNAPPY
+    if (blob.index.compression() == kSnappyCompression) {
+      size_t len = 0;
+      const Slice encoded = blob.payload;
+      if (!snappy::GetUncompressedLength(encoded.data(), encoded.size(),
+                                         &len)) {
+        blob.status = Status::Corruption("Unable to uncompress blob");
+        return {};
+      }
+      const size_t limit =
+          worker ? std::min(decode_limit, 4 * encoded.size()) : decode_limit;
+      if (len <= limit && len > 0) {
+        char* dest;
+        if (worker) {
+          blob.decoded.reset(new char[len]);
+          dest = blob.decoded.get();
+        } else {
+          if (decode_capacity < len) {
+            const size_t new_capacity =
+                std::min(decode_limit, std::max(len, 2 * decode_capacity));
+            auto& study = BlobScanStudy::Get();
+            if (!study.Reserve(new_capacity)) {
+              return {};
+            }
+            decode_buffer.reset(new char[new_capacity]);
+            study.Release(decode_capacity);
+            decode_capacity = new_capacity;
+          }
+          dest = decode_buffer.get();
+        }
+        if (!snappy::RawUncompress(encoded.data(), encoded.size(), dest)) {
+          blob.status = Status::Corruption("Unable to uncompress blob");
+          return {};
+        }
+        if (worker) {
+          blob.decoded_size = len;
+        }
+        return Slice(dest, len);
+      }
+    }
+#else
+    (void)worker;
+#endif
+    return {};
+  }
+
+  void Submit(std::shared_ptr<Submission> submission,
+              std::vector<BlobBatchRead*> reads) {
+    const auto level = GetPerfLevel();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      ++active;
+    }
+    auto& study = BlobScanStudy::Get();
+    const auto queued_at = study.Sample(BlobScanStudy::kCoordinatorQueue);
+    BatchBlobReader::Coordinators()->SubmitJob(
+        [this, submission = std::move(submission), reads = std::move(reads),
+         level, queued_at]() mutable {
+          auto& telemetry = BlobScanStudy::Get();
+          if (telemetry.profile) {
+            BlobScanStudy::NameThread("blob-coord");
+          }
+          telemetry.Record(BlobScanStudy::kCoordinatorQueue, queued_at);
+          const auto running_at = queued_at ? BlobScanStudy::Now() : 0;
+          const auto previous = GetPerfLevel();
+          SetPerfLevel(level);
+          version->ReadBlobBatch(options, reads, &cancelled);
+          SetPerfLevel(previous);
+          telemetry.Record(BlobScanStudy::kCoordinatorRun, running_at);
+          submission.reset();
+          std::lock_guard<std::mutex> lock(mutex);
+          if (--active == 0) {
+            drained.notify_one();
+          }
+        });
+    study.Record(BlobScanStudy::kCoordinatorSubmit, queued_at);
+  }
+
+  void Wait(Slot& slot, SystemClock* clock) {
+    if (slot.ready.load(std::memory_order_acquire)) {
+      return;
+    }
+    const uint64_t start =
+        options.measure_blob_scan_wait ? clock->NowNanos() : 0;
+    std::unique_lock<std::mutex> lock(mutex);
+    waiting.store(&slot);
+    ready.wait(lock, [&] { return slot.ready.load(); });
+    waiting.store(nullptr);
+    if (options.measure_blob_scan_wait) {
+      ++value_waits;
+      value_wait_ns += clock->NowNanos() - start;
+    }
+  }
+
+  void Drain() {
+    std::unique_lock<std::mutex> lock(mutex);
+    cancelled.store(true, std::memory_order_relaxed);
+    drained.wait(lock, [this] { return active == 0; });
+    cancelled.store(false, std::memory_order_relaxed);
+  }
+
+  void RecordBoundaryWait(uint64_t elapsed) {
+    ++boundary_waits;
+    boundary_wait_ns += elapsed;
+    boundary_wait_max_ns = std::max(boundary_wait_max_ns, elapsed);
+  }
+
+  BatchBlobReader reader;
+  const Version* const version;
+  const ReadOptions options;
+  const ReadOptions::BlobScanBatchMode mode;
+  const size_t capacity;
+  const size_t budget;
+  const bool use_decode_buffers;
+  const size_t decode_limit;
+  std::unique_ptr<char[]> decode_buffer;
+  size_t decode_capacity = 0;
+  size_t window = 0;
+  std::deque<Entry> entries;
+  std::deque<Entry> pending;
+  Resume resume = Resume::kAdvance;
+  Status end_status;
+  std::mutex mutex;
+  std::condition_variable ready;
+  std::condition_variable drained;
+  std::atomic<bool> cancelled{false};
+  std::atomic<size_t> reserved{0};
+  std::atomic<Slot*> waiting{nullptr};
+  size_t active = 0;
+  std::deque<std::shared_ptr<Submission>> submissions;
+  size_t head = 0;
+  size_t queued = 0;
+  size_t peak_queued = 0;
+  size_t peak_reserved = 0;
+  size_t resume_charge = 0;
+  uint64_t boundary_waits = 0;
+  uint64_t boundary_wait_ns = 0;
+  uint64_t boundary_wait_max_ns = 0;
+  uint64_t value_waits = 0;
+  uint64_t value_wait_ns = 0;
+};
 
 DBIter::DBIter(Env* _env, const ReadOptions& read_options,
                const ImmutableOptions& ioptions,
@@ -83,6 +311,16 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
       timestamp_ub_(read_options.timestamp),
       timestamp_lb_(read_options.iter_start_ts),
       timestamp_size_(timestamp_ub_ ? timestamp_ub_->size() : 0) {
+  if (read_options.adaptive_blob_scan && version_ &&
+      !version_->storage_info()->GetBlobFiles().empty() && !expose_blob_index &&
+      !read_options.tailing && !read_options.pin_data &&
+      read_options.read_tier == kReadAllTier && !merge_operator_ &&
+      read_options.deadline.count() == 0 && read_options.io_timeout.count() == 0 &&
+      !read_options.timestamp && !read_options.iter_start_ts &&
+      !read_callback && !read_options.table_filter &&
+      read_options.max_skippable_internal_keys == 0) {
+    blob_scan_ = std::make_unique<BlobScanBatch>(version, read_options);
+  }
   RecordTick(statistics_, NO_ITERATOR_CREATED);
   if (pin_thru_lifetime_) {
     pinned_iters_mgr_.StartPinning();
@@ -93,6 +331,22 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
   status_.PermitUncheckedError();
   assert(timestamp_size_ ==
          user_comparator_.user_comparator()->timestamp_size());
+}
+
+DBIter::~DBIter() {
+  ResetBlobScan();
+  ThreadStatus::OperationType cur_op_type =
+      ThreadStatusUtil::GetThreadOperation();
+  ThreadStatusUtil::SetThreadOperation(ThreadStatus::OperationType::OP_UNKNOWN);
+  // Release pinned data if any
+  if (pinned_iters_mgr_.PinningEnabled()) {
+    pinned_iters_mgr_.ReleasePinnedData();
+  }
+  RecordTick(statistics_, NO_ITERATOR_DELETED);
+  ResetInternalKeysSkippedCounter();
+  local_stats_.BumpGlobalStatistics(statistics_);
+  iter_.DeleteIter(arena_mode_);
+  ThreadStatusUtil::SetThreadOperation(cur_op_type);
 }
 
 Status DBIter::GetProperty(std::string prop_name, std::string* prop) {
@@ -110,10 +364,21 @@ Status DBIter::GetProperty(std::string prop_name, std::string* prop) {
     }
     return Status::OK();
   } else if (prop_name == "rocksdb.iterator.internal-key") {
-    *prop = saved_key_.GetUserKey().ToString();
+    *prop = (blob_scan_key_.data() ? blob_scan_key_ : saved_key_.GetUserKey())
+                .ToString();
     return Status::OK();
   } else if (prop_name == "rocksdb.iterator.write-time") {
     PutFixed64(prop, saved_write_unix_time_);
+    return Status::OK();
+  } else if (prop_name == "rocksdb.iterator.blob-scan-stats" && blob_scan_) {
+    const auto& batch = *blob_scan_;
+    prop->clear();
+    for (uint64_t n :
+         {batch.boundary_waits, batch.boundary_wait_ns,
+          batch.boundary_wait_max_ns, batch.value_waits, batch.value_wait_ns,
+          uint64_t{batch.peak_queued}, uint64_t{batch.peak_reserved}}) {
+      PutFixed64(prop, n);
+    }
     return Status::OK();
   }
   return Status::InvalidArgument("Unidentified property.");
@@ -137,49 +402,401 @@ void DBIter::Next() {
 
   PERF_COUNTER_ADD(iter_next_count, 1);
   PERF_CPU_TIMER_GUARD(iter_next_cpu_nanos, clock_);
-  // Release temporarily pinned blocks from last operation
+  const bool batch =
+      blob_scan_ &&
+      (has_blob_scan_output_ ||
+       (is_blob_ && direction_ == kForward && !current_entry_is_merged_));
   ReleaseTempPinnedData();
   ResetBlobValue();
   ResetValueAndColumns();
   local_stats_.skip_count_ += num_internal_keys_skipped_;
   local_stats_.skip_count_--;
   num_internal_keys_skipped_ = 0;
+
+  if (batch) {
+    if (blob_scan_->mode == ReadOptions::BlobScanBatchMode::kSliding) {
+      NextSlidingBlobScan();
+    } else {
+      NextBlobScan();
+    }
+  } else {
+    AdvanceToNextEntry();
+  }
+
+  local_stats_.next_count_++;
+  if (statistics_ != nullptr && valid_) {
+    local_stats_.next_found_count_++;
+    local_stats_.bytes_read_ += key().size() + value().size();
+  }
+}
+
+bool DBIter::FindNextEntryForPrefix(bool skip_current) {
+  ClearSavedValue();
+  if (prefix_same_as_start_) {
+    const Slice prefix = prefix_.GetUserKey();
+    return FindNextUserEntry(skip_current, &prefix);
+  }
+  return FindNextUserEntry(skip_current, nullptr);
+}
+
+void DBIter::AdvanceToNextEntry() {
   bool ok = true;
   if (direction_ == kReverse) {
     is_key_seqnum_zero_ = false;
-    if (!ReverseToForward()) {
-      ok = false;
-    }
+    ok = ReverseToForward();
   } else if (!current_entry_is_merged_) {
-    // If the current value is not a merge, the iter position is the
-    // current key, which is already returned. We can safely issue a
-    // Next() without checking the current key.
-    // If the current key is a merge, very likely iter already points
-    // to the next internal position.
     assert(iter_.Valid());
     iter_.Next();
     PERF_COUNTER_ADD(internal_key_skipped_count, 1);
   }
-
-  local_stats_.next_count_++;
   if (ok && iter_.Valid()) {
-    ClearSavedValue();
-
-    if (prefix_same_as_start_) {
-      assert(prefix_extractor_ != nullptr);
-      const Slice prefix = prefix_.GetUserKey();
-      FindNextUserEntry(true /* skipping the current user key */, &prefix);
-    } else {
-      FindNextUserEntry(true /* skipping the current user key */, nullptr);
-    }
+    FindNextEntryForPrefix(/*skip_current=*/true);
   } else {
     is_key_seqnum_zero_ = false;
     valid_ = false;
   }
-  if (statistics_ != nullptr && valid_) {
-    local_stats_.next_found_count_++;
-    local_stats_.bytes_read_ += (key().size() + value().size());
+}
+
+void DBIter::ResetBlobScan() {
+  if (blob_scan_) {
+    auto& batch = *blob_scan_;
+    batch.reader.Cancel();
+    batch.Drain();
+    uint64_t abandoned = 0;
+    auto count = [&abandoned](const auto& entries, bool skip_first) {
+      for (const auto& entry : entries) {
+        if (!skip_first && entry.is_blob && entry.blob.storage) {
+          abandoned += entry.blob.bytes_read;
+        }
+        skip_first = false;
+      }
+    };
+    count(batch.entries, has_blob_scan_output_);
+    count(batch.pending, false);
+    size_t first = batch.head + (has_blob_scan_output_ ? 1 : 0);
+    for (const auto& submission : batch.submissions) {
+      for (size_t i = first; i < submission->slots.size(); ++i) {
+        const auto& slot = submission->slots[i];
+        if (slot.blob.storage) {
+          abandoned += slot.blob.bytes_read;
+        }
+      }
+      first = 0;
+    }
+    RecordTick(statistics_, BLOB_DB_BATCH_ABANDONED_BYTES, abandoned);
+    batch.entries.clear();
+    batch.pending.clear();
+    batch.submissions.clear();
+    batch.head = batch.queued = 0;
+    batch.end_status.PermitUncheckedError();
+    batch.end_status = Status::OK();
+    batch.resume = BlobScanBatch::Resume::kAdvance;
+    blob_scan_key_ = Slice(nullptr, 0);
+    batch.ResetWindow();
+    has_blob_scan_output_ = false;
   }
+}
+
+void DBIter::FillBlobScanBatch(bool background) {
+  auto& batch = *blob_scan_;
+  auto& entries = background ? batch.pending : batch.entries;
+  assert(entries.empty());
+  batch.resume = BlobScanBatch::Resume::kAdvance;
+  collecting_blob_scan_ = true;
+  std::vector<BlobBatchRead*> reads;
+  reads.reserve(batch.window);
+  const size_t per_batch_budget = batch.budget / 2;
+  const size_t admission = per_batch_budget > kBlobReadBatchCacheBytes
+                               ? per_batch_budget - kBlobReadBatchCacheBytes
+                               : 0;
+  size_t remaining = admission;
+  while (entries.size() < batch.window) {
+    ResetBlobValue();
+    ResetValueAndColumns();
+    AdvanceToNextEntry();
+    if (!valid_) {
+      if (batch.resume != BlobScanBatch::Resume::kCurrent) {
+        batch.resume = BlobScanBatch::Resume::kEnd;
+        batch.end_status = status();
+      }
+      break;
+    }
+
+    const Slice user_key = saved_key_.GetUserKey();
+    BlobBatchRead blob;
+    if (is_blob_) {
+      blob.status = blob.index.DecodeFrom(value_);
+    }
+    const uint64_t payload = is_blob_ && blob.status.ok() &&
+                                     !blob.index.IsInlined() && !blob.index.HasTTL()
+                                 ? blob.index.size()
+                                 : value_.size();
+    const size_t charge = BatchBlobReader::Charge(user_key, payload);
+    if (charge > remaining) {
+      batch.resume = BlobScanBatch::Resume::kCurrent;
+      break;
+    }
+
+    auto& entry = entries.emplace_back();
+    entry.key = user_key.ToString();
+    entry.is_blob = is_blob_;
+    entry.write_time = saved_write_unix_time_;
+    if (is_blob_) {
+      entry.blob = std::move(blob);
+      entry.blob.key = entry.key;
+      reads.push_back(&entry.blob);
+    } else {
+      entry.inline_value = value_.ToString();
+    }
+    remaining -= charge;
+  }
+  collecting_blob_scan_ = false;
+  ResetBlobValue();
+  ResetValueAndColumns();
+  status_ = Status::OK();
+  batch.peak_queued = std::max(
+      batch.peak_queued, entries.size() + (background ? batch.entries.size()
+                                                      : batch.pending.size()));
+  if (!entries.empty()) {
+    batch.peak_reserved =
+        std::max(batch.peak_reserved, (background ? 2 : 1) * per_batch_budget);
+  }
+  batch.window = std::min(batch.capacity, 2 * batch.window);
+  if (background && !reads.empty()) {
+    batch.reader.Submit(std::move(reads));
+  } else {
+    const auto start = batch.options.measure_blob_scan_wait && !reads.empty()
+                           ? clock_->NowNanos()
+                           : 0;
+    batch.reader.Read(std::move(reads));
+    if (start) {
+      batch.RecordBoundaryWait(clock_->NowNanos() - start);
+    }
+  }
+}
+
+void DBIter::NextBlobScan() {
+  auto& batch = *blob_scan_;
+  if (has_blob_scan_output_) {
+    batch.entries.pop_front();
+    has_blob_scan_output_ = false;
+  } else {
+    batch.resume = BlobScanBatch::Resume::kAdvance;
+  }
+
+  if (batch.entries.empty()) {
+    if (!batch.pending.empty()) {
+      const auto start =
+          batch.options.measure_blob_scan_wait ? clock_->NowNanos() : 0;
+      batch.reader.Wait();
+      if (start) {
+        batch.RecordBoundaryWait(clock_->NowNanos() - start);
+      }
+      batch.entries.swap(batch.pending);
+      // The active DBIter key still names the last delivered result. Advance
+      // the real index cursor using the last admitted key of the new batch.
+      saved_key_.SetUserKey(batch.entries.back().key);
+    } else if (batch.resume == BlobScanBatch::Resume::kAdvance) {
+      FillBlobScanBatch(/*background=*/false);
+    }
+    if (!batch.entries.empty() &&
+        batch.mode == ReadOptions::BlobScanBatchMode::kRolling &&
+        batch.resume == BlobScanBatch::Resume::kAdvance) {
+      FillBlobScanBatch(/*background=*/true);
+    }
+  }
+  if (batch.entries.empty()) {
+    if (batch.resume == BlobScanBatch::Resume::kCurrent) {
+      FindNextEntryForPrefix(/*skip_current=*/false);
+    } else {
+      status_ = std::move(batch.end_status);
+      valid_ = false;
+    }
+    return;
+  }
+
+  auto& entry = batch.entries.front();
+  DeliverBlobScanEntry(entry.key, entry.write_time,
+                       entry.is_blob ? &entry.blob : nullptr,
+                       entry.inline_value);
+}
+
+void DBIter::RefillSlidingBlobScan() {
+  auto& batch = *blob_scan_;
+  bool resume_current = batch.resume == BlobScanBatch::Resume::kBudget;
+  batch.resume = BlobScanBatch::Resume::kAdvance;
+  if (!resume_current && !batch.submissions.empty()) {
+    // Advance from the look-ahead cursor, independently of the public key.
+    saved_key_.SetUserKey(batch.submissions.back()->slots.back().key);
+  }
+  auto submission = std::make_shared<BlobScanBatch::Submission>(&batch);
+  std::vector<BlobBatchRead*> reads;
+  const size_t target = batch.window - batch.queued;
+  const size_t budget = batch.budget - 2 * batch.decode_limit;
+  reads.reserve(std::min(
+      target, (budget - batch.reserved.load(std::memory_order_relaxed)) /
+                  BatchBlobReader::kEntryOverhead));
+  collecting_blob_scan_ = true;
+  while (submission->slots.size() < target) {
+    ResetBlobValue();
+    ResetValueAndColumns();
+    if (resume_current) {
+      FindNextEntryForPrefix(/*skip_current=*/false);
+      resume_current = false;
+    } else {
+      AdvanceToNextEntry();
+    }
+    if (!valid_) {
+      if (batch.resume != BlobScanBatch::Resume::kCurrent) {
+        batch.resume = BlobScanBatch::Resume::kEnd;
+        batch.end_status = status();
+      }
+      break;
+    }
+    const Slice key = saved_key_.GetUserKey();
+    BlobBatchRead blob;
+    if (is_blob_) {
+      blob.status = blob.index.DecodeFrom(value_);
+    }
+    const auto bytes = is_blob_ && blob.status.ok() &&
+                               !blob.index.IsInlined() && !blob.index.HasTTL()
+                           ? blob.index.size()
+                           : value_.size();
+    size_t charge = BatchBlobReader::Charge(key, bytes);
+    if (charge != std::numeric_limits<size_t>::max() && is_blob_ &&
+        batch.use_decode_buffers &&
+        (batch.options.blob_scan_decode ==
+             ReadOptions::BlobScanDecode::kWorker ||
+         batch.options.blob_scan_decode ==
+             ReadOptions::BlobScanDecode::kOwned)) {
+      charge += std::min<size_t>(batch.decode_limit, 4 * bytes);
+    }
+    if (charge > budget - batch.reserved.load(std::memory_order_relaxed) ||
+        !BlobScanStudy::Get().Reserve(charge)) {
+      batch.resume_charge = charge;
+      batch.resume = charge <= budget ? BlobScanBatch::Resume::kBudget
+                                      : BlobScanBatch::Resume::kCurrent;
+      break;
+    }
+    batch.reserved.fetch_add(charge, std::memory_order_relaxed);
+    submission->charge += charge;
+    auto& slot = submission->slots.emplace_back();
+    slot.key.assign(key.data(), key.size());
+    slot.write_time = saved_write_unix_time_;
+    slot.is_blob = is_blob_;
+    if (slot.is_blob) {
+      slot.owner = &batch;
+      slot.blob = std::move(blob);
+      slot.blob.key = slot.key;
+      slot.blob.on_ready = &BlobScanBatch::Complete;
+      slot.blob.ready_arg = &slot;
+      reads.push_back(&slot.blob);
+    } else {
+      slot.inline_value.assign(value_.data(), value_.size());
+      slot.ready.store(true, std::memory_order_relaxed);
+    }
+  }
+  collecting_blob_scan_ = false;
+  ResetBlobValue();
+  ResetValueAndColumns();
+  status_ = Status::OK();
+  if (submission->slots.empty()) {
+    return;
+  }
+  batch.queued += submission->slots.size();
+  batch.peak_queued = std::max(batch.peak_queued, batch.queued);
+  batch.peak_reserved = std::max(
+      batch.peak_reserved,
+      batch.reserved.load(std::memory_order_relaxed) + 2 * batch.decode_limit);
+  batch.submissions.push_back(submission);
+  if (!reads.empty()) {
+    batch.Submit(std::move(submission), std::move(reads));
+  }
+}
+
+void DBIter::NextSlidingBlobScan() {
+  auto& batch = *blob_scan_;
+  if (has_blob_scan_output_) {
+    auto& submission = *batch.submissions.front();
+    --batch.queued;
+    if (batch.queued == 0 && blob_scan_key_.data() &&
+        batch.resume == BlobScanBatch::Resume::kAdvance) {
+      saved_key_.SetUserKey(blob_scan_key_);
+    }
+    blob_scan_key_ = Slice(nullptr, 0);
+    if (++batch.head == submission.slots.size()) {
+      batch.submissions.pop_front();
+      batch.head = 0;
+    }
+    has_blob_scan_output_ = false;
+  } else {
+    batch.resume = BlobScanBatch::Resume::kAdvance;
+  }
+
+  const size_t refill = std::clamp<size_t>(batch.window / 2, 1, 1024);
+  const auto budget_available = batch.budget - 2 * batch.decode_limit -
+                                batch.reserved.load(std::memory_order_relaxed);
+  if ((batch.resume == BlobScanBatch::Resume::kAdvance ||
+       (batch.resume == BlobScanBatch::Resume::kBudget &&
+        batch.resume_charge <= budget_available)) &&
+      batch.queued <= batch.window - refill) {
+    RefillSlidingBlobScan();
+    batch.window = std::min(batch.capacity, batch.window * 2);
+  }
+  if (batch.submissions.empty()) {
+    if (batch.resume == BlobScanBatch::Resume::kCurrent ||
+        batch.resume == BlobScanBatch::Resume::kBudget) {
+      FindNextEntryForPrefix(/*skip_current=*/false);
+    } else {
+      status_ = std::move(batch.end_status);
+      valid_ = false;
+    }
+    return;
+  }
+
+  auto& slot = batch.submissions.front()->slots[batch.head];
+  batch.Wait(slot, clock_);
+  DeliverBlobScanEntry(slot.key, slot.write_time,
+                       slot.is_blob ? &slot.blob : nullptr, slot.inline_value);
+}
+
+void DBIter::DeliverBlobScanEntry(Slice key, uint64_t write_time,
+                                  BlobBatchRead* blob, Slice inline_value) {
+  auto& batch = *blob_scan_;
+  if (batch.mode == ReadOptions::BlobScanBatchMode::kSliding &&
+      batch.options.blob_scan_pin_key) {
+    blob_scan_key_ = key;
+  } else {
+    saved_key_.SetUserKey(key);
+  }
+  saved_write_unix_time_ = write_time;
+  if (blob) {
+    Slice decoded;
+    if (batch.use_decode_buffers) {
+      if (blob->decoded) {
+        decoded = Slice(blob->decoded.get(), blob->decoded_size);
+      } else if (batch.options.blob_scan_decode ==
+                 ReadOptions::BlobScanDecode::kOwned) {
+        decoded = batch.Decode(*blob, true);
+      }
+      if (decoded.empty()) {
+        decoded = batch.Decode(*blob, false);
+      }
+    }
+    status_ = decoded.empty() ? batch.reader.Finish(blob, &blob_value_)
+                              : Status::OK();
+    if (!status_.ok()) {
+      ResetBlobScan();
+      valid_ = false;
+      return;
+    }
+    is_blob_ = true;
+    SetValueAndColumnsFromPlain(decoded.empty() ? Slice(blob_value_) : decoded);
+  } else {
+    SetValueAndColumnsFromPlain(inline_value);
+  }
+  valid_ = true;
+  has_blob_scan_output_ = true;
 }
 
 bool DBIter::SetBlobValueIfNeeded(const Slice& user_key,
@@ -373,6 +990,12 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
                CompareKeyForSkip(ikey_.user_key, saved_key_.GetUserKey()) > 0);
         num_skipped = 0;
         reseek_done = false;
+        if (collecting_blob_scan_ &&
+            (ikey_.type == kTypeMerge || ikey_.type == kTypeWideColumnEntity)) {
+          blob_scan_->resume = BlobScanBatch::Resume::kCurrent;
+          valid_ = false;
+          return false;
+        }
         switch (ikey_.type) {
           case kTypeDeletion:
           case kTypeDeletionWithTimestamp:
@@ -407,6 +1030,13 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
             }
 
             if (ikey_.type == kTypeBlobIndex) {
+              if (collecting_blob_scan_) {
+                is_blob_ = true;
+                saved_write_unix_time_ = iter_.write_unix_time();
+                SetValueAndColumnsFromPlain(iter_.value());
+                valid_ = true;
+                return true;
+              }
               if (!SetBlobValueIfNeeded(ikey_.user_key, iter_.value())) {
                 return false;
               }
@@ -679,6 +1309,16 @@ void DBIter::Prev() {
   ResetBlobValue();
   ResetValueAndColumns();
   ResetInternalKeysSkippedCounter();
+  if (has_blob_scan_output_) {
+    const std::string anchor = key().ToString();
+    ResetBlobScan();
+    SetSavedKeyToSeekTarget(anchor);
+    iter_.Seek(saved_key_.GetInternalKey());
+    if (!iter_.status().ok()) {
+      valid_ = false;
+      return;
+    }
+  }
   bool ok = true;
   if (direction_ == kForward) {
     if (!ReverseToBackward()) {
@@ -1516,6 +2156,7 @@ void DBIter::Seek(const Slice& target) {
         .PermitUncheckedError();
   }
 
+  ResetBlobScan();
   status_ = Status::OK();
   ReleaseTempPinnedData();
   ResetBlobValue();
@@ -1592,6 +2233,7 @@ void DBIter::SeekForPrev(const Slice& target) {
         .PermitUncheckedError();
   }
 
+  ResetBlobScan();
   status_ = Status::OK();
   ReleaseTempPinnedData();
   ResetBlobValue();
@@ -1650,6 +2292,7 @@ void DBIter::SeekToFirst() {
   if (!expect_total_order_inner_iter()) {
     max_skip_ = std::numeric_limits<uint64_t>::max();
   }
+  ResetBlobScan();
   status_ = Status::OK();
   // if iterator is empty, this status_ could be unchecked.
   status_.PermitUncheckedError();
@@ -1713,6 +2356,7 @@ void DBIter::SeekToLast() {
   if (!expect_total_order_inner_iter()) {
     max_skip_ = std::numeric_limits<uint64_t>::max();
   }
+  ResetBlobScan();
   status_ = Status::OK();
   // if iterator is empty, this status_ could be unchecked.
   status_.PermitUncheckedError();

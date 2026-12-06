@@ -241,6 +241,7 @@ class CompactionIterator {
   ~CompactionIterator();
 
   void ResetRecordCounts();
+  void ConfigureBlobGCReadBatch();
 
   // Seek to the beginning of the compaction iterator output.
   //
@@ -253,32 +254,50 @@ class CompactionIterator {
   void Next();
 
   // Getters
-  const Slice& key() const { return key_; }
-  const Slice& value() const { return value_; }
-  const Status& status() const { return status_; }
-  const ParsedInternalKey& ikey() const { return ikey_; }
-  inline bool Valid() const { return validity_info_.IsValid(); }
+  const Slice& key() const { return gc_output_ ? gc_output_->key : key_; }
+  const Slice& value() const { return gc_output_ ? gc_output_->value : value_; }
+  const Status& status() const {
+    return gc_output_ ? gc_output_->status : status_;
+  }
+  const ParsedInternalKey& ikey() const {
+    return gc_output_ ? gc_output_->ikey : ikey_;
+  }
+  bool Valid() const {
+    return gc_output_ ? gc_output_->status.ok() : validity_info_.IsValid();
+  }
   const Slice& user_key() const {
+    if (gc_output_) {
+      return gc_output_->ikey.user_key;
+    }
     if (UNLIKELY(is_range_del_)) {
       return ikey_.user_key;
     }
     return current_user_key_;
   }
   const CompactionIterationStats& iter_stats() const { return iter_stats_; }
+  uint64_t FinishBlobReadAhead();
   bool HasNumInputEntryScanned() const { return input_.HasNumItered(); }
   uint64_t NumInputEntryScanned() const { return input_.NumItered(); }
   // If the current key should be placed on penultimate level, only valid if
   // per_key_placement is supported
   bool output_to_penultimate_level() const {
-    return output_to_penultimate_level_;
+    return !gc_output_ && output_to_penultimate_level_;
   }
-  Status InputStatus() const { return input_.status(); }
+  Status InputStatus() const {
+    return gc_output_ ? Status::OK() : input_.status();
+  }
 
-  bool IsDeleteRangeSentinelKey() const { return is_range_del_; }
+  bool IsDeleteRangeSentinelKey() const { return !gc_output_ && is_range_del_; }
 
  private:
   // Processes the input stream to find the next output
   void NextFromInput();
+  void Advance();
+  void FillBlobGCBatch(bool background);
+  void PrefetchFollowingBlobGC();
+  void MaterializeBlobGCOutput();
+  void RecordBlobRelocation(uint64_t size, uint64_t bytes_read);
+  class BlobGCWaitTimer;
 
   // Do final preparations before presenting the output to the callee.
   void PrepareOutput();
@@ -467,6 +486,17 @@ class CompactionIterator {
 
   std::unique_ptr<BlobFetcher> blob_fetcher_;
   std::unique_ptr<PrefetchBufferCollection> prefetch_buffers_;
+
+  struct BlobGCOutput {
+    Slice key;
+    Slice value;
+    ParsedInternalKey ikey;
+    Status status;
+  };
+  struct BlobGCReadBatch;
+  std::unique_ptr<BlobGCReadBatch> blob_gc_batch_;
+  BlobGCOutput* gc_output_ = nullptr;
+  bool measure_blob_gc_io_wait_ = false;
 
   std::string blob_index_;
   PinnableSlice blob_value_;

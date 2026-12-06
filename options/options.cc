@@ -109,6 +109,9 @@ AdvancedColumnFamilyOptions::AdvancedColumnFamilyOptions(const Options& options)
       blob_garbage_collection_force_threshold(
           options.blob_garbage_collection_force_threshold),
       blob_compaction_readahead_size(options.blob_compaction_readahead_size),
+      blob_gc_batch_entries(options.blob_gc_batch_entries),
+      blob_gc_prefetch_buffer_bytes(options.blob_gc_prefetch_buffer_bytes),
+      measure_blob_gc_io_wait(options.measure_blob_gc_io_wait),
       blob_file_starting_level(options.blob_file_starting_level),
       blob_cache(options.blob_cache),
       prepopulate_blob_cache(options.prepopulate_blob_cache),
@@ -449,6 +452,14 @@ void ColumnFamilyOptions::Dump(Logger* log) const {
     ROCKS_LOG_HEADER(
         log, "         Options.blob_compaction_readahead_size: %" PRIu64,
         blob_compaction_readahead_size);
+    ROCKS_LOG_HEADER(log,
+                     "              Options.blob_gc_batch_entries: %" PRIu64,
+                     blob_gc_batch_entries);
+    ROCKS_LOG_HEADER(log,
+                     "       Options.blob_gc_prefetch_buffer_bytes: %" PRIu64,
+                     blob_gc_prefetch_buffer_bytes);
+    ROCKS_LOG_HEADER(log, "            Options.measure_blob_gc_io_wait: %d",
+                     measure_blob_gc_io_wait);
     ROCKS_LOG_HEADER(log, "               Options.blob_file_starting_level: %d",
                      blob_file_starting_level);
     if (blob_cache) {

@@ -486,6 +486,18 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct MutableCFOptions, blob_compaction_readahead_size),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
+        {"blob_gc_batch_entries",
+         {offsetof(struct MutableCFOptions, blob_gc_batch_entries),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
+        {"measure_blob_gc_io_wait",
+         {offsetof(struct MutableCFOptions, measure_blob_gc_io_wait),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
+        {"blob_gc_prefetch_buffer_bytes",
+         {offsetof(struct MutableCFOptions, blob_gc_prefetch_buffer_bytes),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
         {"blob_file_starting_level",
          {offsetof(struct MutableCFOptions, blob_file_starting_level),
           OptionType::kInt, OptionVerificationType::kNormal,
@@ -1168,6 +1180,12 @@ void MutableCFOptions::Dump(Logger* log) const {
                  blob_garbage_collection_force_threshold);
   ROCKS_LOG_INFO(log, "           blob_compaction_readahead_size: %" PRIu64,
                  blob_compaction_readahead_size);
+  ROCKS_LOG_INFO(log, "                 blob_gc_batch_entries: %" PRIu64,
+                 blob_gc_batch_entries);
+  ROCKS_LOG_INFO(log, "          blob_gc_prefetch_buffer_bytes: %" PRIu64,
+                 blob_gc_prefetch_buffer_bytes);
+  ROCKS_LOG_INFO(log, "               measure_blob_gc_io_wait: %d",
+                 measure_blob_gc_io_wait);
   ROCKS_LOG_INFO(log, "                 blob_file_starting_level: %d",
                  blob_file_starting_level);
   ROCKS_LOG_INFO(log, "                   prepopulate_blob_cache: %s",

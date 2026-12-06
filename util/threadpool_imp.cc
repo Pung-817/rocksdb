@@ -9,6 +9,8 @@
 
 #include "util/threadpool_imp.h"
 
+#include "db/blob/blob_scan_study.h"
+
 #ifndef OS_WIN
 #include <unistd.h>
 #endif
@@ -401,7 +403,10 @@ void ThreadPoolImpl::Impl::StartBGThreads() {
 void ThreadPoolImpl::Impl::Submit(std::function<void()>&& schedule,
                                   std::function<void()>&& unschedule,
                                   void* tag) {
+  auto& study = BlobScanStudy::Get();
+  const auto lock_start = study.Sample(BlobScanStudy::kPoolSubmitLock);
   std::lock_guard<std::mutex> lock(mu_);
+  study.Record(BlobScanStudy::kPoolSubmitLock, lock_start);
 
   if (exit_all_threads_) {
     return;

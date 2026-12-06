@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cinttypes>
+#include <tuple>
 
 #include "rocksdb/compression_type.h"
 #include "rocksdb/slice.h"
@@ -13,6 +14,8 @@
 #include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+struct BlobBatchRead;
 
 // A read Blob request structure for use in BlobSource::MultiGetBlob and
 // BlobFileReader::MultiGetBlob.
@@ -35,6 +38,8 @@ struct BlobReadRequest {
 
   // Status of read
   Status* status = nullptr;
+
+  BlobBatchRead* batch_read = nullptr;
 
   BlobReadRequest(const Slice& _user_key, uint64_t _offset, size_t _len,
                   CompressionType _compression, PinnableSlice* _result,

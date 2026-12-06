@@ -529,6 +529,14 @@ enum Tickers : uint32_t {
   // Footer corruption detected when opening an SST file for reading
   SST_FOOTER_CORRUPTION_COUNT,
 
+  // Encoded Blob records read ahead but never delivered by the iterator.
+  BLOB_DB_BATCH_ABANDONED_BYTES,
+
+  BLOB_DB_GC_BATCHES,
+  BLOB_DB_GC_PREFETCH_RESIDENT_HITS,
+  BLOB_DB_GC_PREFETCH_BUFFER_BYTES,
+  BLOB_DB_GC_IO_WAIT_NANOS,
+
   TICKER_ENUM_MAX
 };
 

@@ -323,6 +323,14 @@ class FilePrefetchBuffer {
                         uint64_t offset, size_t n, Slice* result, Status* s,
                         bool for_compaction = false);
 
+  bool IsCompactionRangeResident(uint64_t offset, size_t n) const;
+  size_t CompactionBufferCapacity() const;
+  void SetBoundedCompactionBuffer() { bounded_compaction_buffer_ = true; }
+  bool CompactionReadFits(size_t alignment, size_t record_size) const {
+    return !bounded_compaction_buffer_ ||
+           (alignment <= 4096 && record_size <= max_readahead_size_);
+  }
+
   // The minimum `offset` ever passed to TryReadFromCache(). This will nly be
   // tracked if track_min_offset = true.
   size_t min_offset_read() const { return min_offset_read_; }
@@ -613,6 +621,7 @@ class FilePrefetchBuffer {
   // poll the submitted request without checking if data is sequential and
   // num_file_reads_.
   bool explicit_prefetch_submitted_;
+  bool bounded_compaction_buffer_ = false;
 
   FileSystem* fs_;
   SystemClock* clock_;

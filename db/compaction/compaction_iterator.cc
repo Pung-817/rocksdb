@@ -7,7 +7,9 @@
 
 #include <iterator>
 #include <limits>
+#include <optional>
 
+#include "db/blob/batch_blob_reader.h"
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_builder.h"
 #include "db/blob/blob_index.h"
@@ -18,10 +20,59 @@
 #include "logging/logging.h"
 #include "port/likely.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/table_properties.h"
 #include "table/internal_iterator.h"
 #include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+struct CompactionIterator::BlobGCReadBatch {
+  struct Entry {
+    std::string internal_key;
+    std::string unchanged_index;
+    BlobBatchRead read;
+    BlobGCOutput output;
+    bool relocate = false;
+  };
+
+  enum class Resume { kAdvance, kPrepare, kReady };
+
+  BlobGCReadBatch(const Version* version, const ReadOptions& options, size_t n,
+                  PrefetchBufferCollection* prefetch)
+      : capacity(n), reader(version, options, prefetch) {}
+
+  const size_t capacity;
+  std::deque<Entry> entries;
+  std::deque<Entry> pending_entries;
+  std::optional<BlobIndex> relocate;
+  PinnableSlice value;
+  std::string new_index;
+  Resume resume = Resume::kReady;
+  // Destroy and drain the reader before destroying any of its input slices.
+  BatchBlobReader reader;
+};
+
+class CompactionIterator::BlobGCWaitTimer {
+ public:
+  explicit BlobGCWaitTimer(CompactionIterator* iter) : iter_(iter) {
+    if (iter_->measure_blob_gc_io_wait_) {
+      wall_ = iter_->clock_->NowNanos();
+      cpu_ = iter_->clock_->CPUNanos();
+    }
+  }
+  ~BlobGCWaitTimer() {
+    if (iter_->measure_blob_gc_io_wait_) {
+      const uint64_t cpu = iter_->clock_->CPUNanos() - cpu_;
+      const uint64_t wall = iter_->clock_->NowNanos() - wall_;
+      iter_->iter_stats_.blob_io_wait_nanos += wall - std::min(wall, cpu);
+    }
+  }
+
+ private:
+  CompactionIterator* iter_;
+  uint64_t wall_ = 0;
+  uint64_t cpu_ = 0;
+};
 CompactionIterator::CompactionIterator(
     InternalIterator* input, const Comparator* cmp, MergeHelper* merge_helper,
     SequenceNumber last_sequence, std::vector<SequenceNumber>* snapshots,
@@ -147,12 +198,98 @@ void CompactionIterator::ResetRecordCounts() {
   iter_stats_.num_optimized_del_drop_obsolete = 0;
 }
 
+void CompactionIterator::ConfigureBlobGCReadBatch() {
+  if (!compaction_ || !compaction_->real_compaction() || !blob_fetcher_ ||
+      !compaction_->enable_blob_garbage_collection()) {
+    return;
+  }
+  const Compaction* compaction = compaction_->real_compaction();
+  const auto* options = compaction->mutable_cf_options();
+  measure_blob_gc_io_wait_ = options->measure_blob_gc_io_wait;
+  if (!options->blob_gc_batch_entries || compaction_filter_ ||
+      snapshot_checker_ || !snapshots_->empty() ||
+      compaction->immutable_options()->merge_operator ||
+      compaction->SupportsPerKeyPlacement() || timestamp_size_) {
+    return;
+  }
+  const auto& tables = compaction->GetInputTableProperties();
+  // A look-ahead read must not advance the input range tombstone state ahead
+  // of a writer that shares that state while making the next SST file.
+  size_t input_files = 0;
+  for (size_t level = 0; level < compaction->num_input_levels(); ++level) {
+    input_files += compaction->num_input_files(level);
+  }
+  if (tables.size() != input_files ||
+      std::any_of(tables.begin(), tables.end(), [](const auto& item) {
+        return !item.second || item.second->num_range_deletions != 0;
+      })) {
+    return;
+  }
+  ReadOptions read;
+  read.fill_cache = false;
+  read.io_activity = Env::IOActivity::kCompaction;
+  blob_gc_batch_ = std::make_unique<BlobGCReadBatch>(
+      compaction_->input_version(), read,
+      static_cast<size_t>(std::min<uint64_t>(options->blob_gc_batch_entries,
+                                             BatchBlobReader::kMaxEntries)),
+      options->blob_gc_prefetch_buffer_bytes ? prefetch_buffers_.get()
+                                             : nullptr);
+}
+
+uint64_t CompactionIterator::FinishBlobReadAhead() {
+  if (blob_gc_batch_) {
+    blob_gc_batch_->reader.Cancel();
+  }
+  return prefetch_buffers_ ? prefetch_buffers_->AllocatedBytes() : 0;
+}
+
 void CompactionIterator::SeekToFirst() {
   NextFromInput();
   PrepareOutput();
+  if (blob_gc_batch_ && blob_gc_batch_->relocate) {
+    FillBlobGCBatch(/*background=*/false);
+    PrefetchFollowingBlobGC();
+    MaterializeBlobGCOutput();
+  }
 }
 
 void CompactionIterator::Next() {
+  if (gc_output_) {
+    auto& batch = *blob_gc_batch_;
+    gc_output_ = nullptr;
+    batch.value.Reset();
+    batch.entries.pop_front();
+    if (batch.entries.empty()) {
+      if (!batch.pending_entries.empty()) {
+        {
+          BlobGCWaitTimer timer(this);
+          batch.reader.Wait();
+        }
+        batch.entries.swap(batch.pending_entries);
+        PrefetchFollowingBlobGC();
+      } else if (batch.resume == BlobGCReadBatch::Resume::kAdvance) {
+        Advance();
+        PrepareOutput();
+      } else if (batch.resume == BlobGCReadBatch::Resume::kPrepare) {
+        PrepareOutput();
+      }
+    }
+    if (!batch.entries.empty()) {
+      MaterializeBlobGCOutput();
+      return;
+    }
+  } else {
+    Advance();
+    PrepareOutput();
+  }
+  if (blob_gc_batch_ && blob_gc_batch_->relocate) {
+    FillBlobGCBatch(/*background=*/false);
+    PrefetchFollowingBlobGC();
+    MaterializeBlobGCOutput();
+  }
+}
+
+void CompactionIterator::Advance() {
   // If there is a merge output, return it before continuing to process the
   // input.
   if (merge_out_iter_.Valid()) {
@@ -218,8 +355,133 @@ void CompactionIterator::Next() {
     // Record that we've outputted a record for the current key.
     has_outputted_key_ = true;
   }
+}
 
-  PrepareOutput();
+void CompactionIterator::FillBlobGCBatch(bool background) {
+  auto& batch = *blob_gc_batch_;
+  auto& entries = background ? batch.pending_entries : batch.entries;
+  std::vector<BlobBatchRead*> reads;
+  reads.reserve(batch.capacity);
+  size_t remaining = BatchBlobReader::kAdmissionBytes;
+  assert(entries.empty());
+  assert(Valid() && !is_range_del_ && ikey_.type == kTypeBlobIndex);
+  while (true) {
+    const auto size = batch.relocate ? batch.relocate->size() : value_.size();
+    const size_t charge = BatchBlobReader::Charge(user_key(), size);
+    if (!entries.empty() && charge > remaining) {
+      break;
+    }
+    auto& entry = entries.emplace_back();
+    entry.internal_key = key_.ToString();
+    entry.output.key = entry.internal_key;
+    entry.output.ikey = ikey_;
+    entry.output.ikey.user_key = ExtractUserKey(entry.internal_key);
+    if (batch.relocate) {
+      entry.relocate = true;
+      entry.read.key = entry.output.ikey.user_key;
+      entry.read.index = *batch.relocate;
+      batch.relocate.reset();
+      if (charge > remaining) {
+        entry.read.read_on_demand = true;
+      } else {
+        reads.push_back(&entry.read);
+      }
+    } else {
+      entry.unchanged_index = value_.ToString();
+      entry.output.value = entry.unchanged_index;
+    }
+    batch.resume = BlobGCReadBatch::Resume::kAdvance;
+    if (entries.size() == batch.capacity || charge > remaining) {
+      break;
+    }
+    remaining -= charge;
+    Advance();
+    batch.resume = BlobGCReadBatch::Resume::kReady;
+    if (!Valid()) {
+      break;
+    }
+    if (ikey_.type != kTypeBlobIndex || is_range_del_) {
+      // A regular output may write a new Blob. Hold off until earlier staged
+      // outputs have used the same builder.
+      batch.resume = BlobGCReadBatch::Resume::kPrepare;
+      break;
+    }
+    PrepareOutput();
+    if (!Valid()) {
+      break;
+    }
+  }
+  if (!reads.empty()) {
+    ++iter_stats_.num_blob_batches;
+    if (background) {
+      batch.reader.Submit(std::move(reads));
+    } else {
+      BlobGCWaitTimer timer(this);
+      batch.reader.Read(std::move(reads));
+    }
+  }
+}
+
+void CompactionIterator::PrefetchFollowingBlobGC() {
+  auto& batch = *blob_gc_batch_;
+  assert(!batch.entries.empty());
+  if (batch.resume == BlobGCReadBatch::Resume::kAdvance) {
+    Advance();
+    batch.resume = BlobGCReadBatch::Resume::kReady;
+    if (Valid()) {
+      if (ikey_.type != kTypeBlobIndex || is_range_del_) {
+        batch.resume = BlobGCReadBatch::Resume::kPrepare;
+        return;
+      }
+      PrepareOutput();
+    }
+  }
+  if (Valid() && batch.relocate) {
+    FillBlobGCBatch(/*background=*/true);
+  }
+}
+
+void CompactionIterator::MaterializeBlobGCOutput() {
+  auto& batch = *blob_gc_batch_;
+  auto& entry = batch.entries.front();
+  gc_output_ = &entry.output;
+  if (!entry.relocate) {
+    return;
+  }
+  {
+    BlobGCWaitTimer timer(this);
+    gc_output_->status = batch.reader.Finish(&entry.read, &batch.value);
+  }
+  if (!gc_output_->status.ok()) {
+    return;
+  }
+  RecordBlobRelocation(entry.read.index.size(), entry.read.bytes_read);
+
+  batch.new_index.clear();
+  if (blob_file_builder_) {
+    gc_output_->status =
+        blob_file_builder_->Add(entry.read.key, batch.value, &batch.new_index);
+    if (!gc_output_->status.ok()) {
+      return;
+    }
+  }
+  if (batch.new_index.empty()) {
+    gc_output_->ikey.type = kTypeValue;
+    const size_t tag = entry.internal_key.size() - sizeof(uint64_t);
+    EncodeFixed64(entry.internal_key.data() + tag,
+                  PackSequenceAndType(gc_output_->ikey.sequence, kTypeValue));
+    gc_output_->value = batch.value;
+  } else {
+    gc_output_->value = batch.new_index;
+  }
+}
+
+void CompactionIterator::RecordBlobRelocation(uint64_t size,
+                                              uint64_t bytes_read) {
+  ++iter_stats_.num_blobs_read;
+  iter_stats_.total_blob_bytes_read += bytes_read;
+  ++iter_stats_.num_blobs_relocated;
+  iter_stats_.total_blob_bytes_relocated += size;
 }
 
 bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
@@ -1179,6 +1441,11 @@ void CompactionIterator::GarbageCollectBlobIfNeeded() {
       return;
     }
 
+    if (blob_gc_batch_) {
+      blob_gc_batch_->relocate = blob_index;
+      return;
+    }
+
     FilePrefetchBuffer* prefetch_buffer =
         prefetch_buffers_ ? prefetch_buffers_->GetOrCreatePrefetchBuffer(
                                 blob_index.file_number())
@@ -1189,6 +1456,7 @@ void CompactionIterator::GarbageCollectBlobIfNeeded() {
     {
       assert(blob_fetcher_);
 
+      BlobGCWaitTimer timer(this);
       const Status s = blob_fetcher_->FetchBlob(
           user_key(), blob_index, prefetch_buffer, &blob_value_, &bytes_read);
 
@@ -1200,11 +1468,7 @@ void CompactionIterator::GarbageCollectBlobIfNeeded() {
       }
     }
 
-    ++iter_stats_.num_blobs_read;
-    iter_stats_.total_blob_bytes_read += bytes_read;
-
-    ++iter_stats_.num_blobs_relocated;
-    iter_stats_.total_blob_bytes_relocated += blob_index.size();
+    RecordBlobRelocation(blob_index.size(), bytes_read);
 
     value_ = blob_value_;
 
@@ -1298,6 +1562,9 @@ void CompactionIterator::DecideOutputLevel() {
 }
 
 void CompactionIterator::PrepareOutput() {
+  if (blob_gc_batch_) {
+    blob_gc_batch_->relocate.reset();
+  }
   if (Valid()) {
     if (LIKELY(!is_range_del_)) {
       if (ikey_.type == kTypeValue) {
@@ -1489,8 +1756,10 @@ CompactionIterator::CreatePrefetchBufferCollectionIfNeeded(
     return nullptr;
   }
 
-  return std::unique_ptr<PrefetchBufferCollection>(
-      new PrefetchBufferCollection(readahead_size));
+  const auto* real = compaction->real_compaction();
+  const uint64_t budget =
+      real ? real->mutable_cf_options()->blob_gc_prefetch_buffer_bytes : 0;
+  return std::make_unique<PrefetchBufferCollection>(readahead_size, budget);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

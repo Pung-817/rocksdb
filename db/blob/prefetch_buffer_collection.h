@@ -22,15 +22,25 @@ namespace ROCKSDB_NAMESPACE {
 // positions even when reading the same file.
 class PrefetchBufferCollection {
  public:
-  explicit PrefetchBufferCollection(uint64_t readahead_size)
-      : readahead_size_(readahead_size) {
+  explicit PrefetchBufferCollection(uint64_t readahead_size,
+                                    uint64_t budget = 0)
+      : readahead_size_(readahead_size),
+        max_files_(budget ? (readahead_size <= UINT64_MAX - kAlignmentSlack
+                                 ? budget / (readahead_size + kAlignmentSlack)
+                                 : 0)
+                          : UINT64_MAX),
+        bounded_(budget != 0) {
     assert(readahead_size_ > 0);
   }
 
   FilePrefetchBuffer* GetOrCreatePrefetchBuffer(uint64_t file_number);
+  uint64_t AllocatedBytes() const;
 
  private:
-  uint64_t readahead_size_;
+  static constexpr size_t kAlignmentSlack = 3 * 4096;
+  const uint64_t readahead_size_;
+  const uint64_t max_files_;
+  const bool bounded_;
   std::unordered_map<uint64_t, std::unique_ptr<FilePrefetchBuffer>>
       prefetch_buffers_;  // maps file number to prefetch buffer
 };
