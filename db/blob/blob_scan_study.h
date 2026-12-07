@@ -22,8 +22,8 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-// Process-local controls for the read-only concurrency study. Configure before
-// opening the DB, then leave the controls immutable until all readers drain.
+// Process-local Blob read pools and speculation budget. Experiment overrides
+// must be configured before opening a DB.
 class BlobScanStudy {
  public:
   enum Stage : size_t {
@@ -143,10 +143,10 @@ class BlobScanStudy {
   bool track_reads = false;
   bool progressive_window = true;
   bool scan_coalesce = true;
-  size_t io_limit = 0;
-  size_t buffer_limit = 0;
-  int coordinators = 2;
-  int workers = 4;
+  size_t io_limit = 32;
+  size_t buffer_limit = 16 * 1024 * 1024;
+  int coordinators = 16;
+  int workers = 16;
 
   std::array<Timing, kStages> timings{};
   std::atomic<size_t> buffers{0};

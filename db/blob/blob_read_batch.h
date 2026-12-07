@@ -31,6 +31,8 @@ struct BlobBatchRead {
   // Keep the read window alive until the caller needs to decode this Value.
   std::shared_ptr<void> storage;
   Slice payload;
+  bool defer_checksum = false;
+  Slice unverified_record;
   uint64_t bytes_read = 0;
   bool read_on_demand = false;
   void (*on_ready)(void*) = nullptr;

@@ -2348,6 +2348,14 @@ Status Version::FinishBlobRead(const ReadOptions& read_options,
 
 bool Version::HasBlobCache() const { return blob_source_->GetBlobCache(); }
 
+size_t Version::EnterBlobScan() const {
+  return vset_->active_blob_scans_.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void Version::LeaveBlobScan() const {
+  vset_->active_blob_scans_.fetch_sub(1, std::memory_order_relaxed);
+}
+
 void Version::MultiGetBlob(
     const ReadOptions& read_options, MultiGetRange& range,
     std::unordered_map<uint64_t, BlobReadContexts>& blob_ctxs) {

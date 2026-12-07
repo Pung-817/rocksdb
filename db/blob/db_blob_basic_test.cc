@@ -290,6 +290,59 @@ TEST_F(DBBlobBasicTest, SlidingRequestedWithMergeOperatorUsesNativeIterator) {
                   .IsInvalidArgument());
 }
 
+TEST_F(DBBlobBasicTest, SlidingHybridCountsStartedTraversals) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 256;
+  Reopen(options);
+  const std::string value(1024, 'h');
+  for (int i = 0; i < 512; ++i) {
+    ASSERT_OK(Put(Key(i), value));
+  }
+  ASSERT_OK(Flush());
+
+  ReadOptions read;
+  read.adaptive_blob_scan = true;
+  read.blob_scan_hybrid = true;
+  read.blob_scan_batch_mode = ReadOptions::BlobScanBatchMode::kSliding;
+  read.blob_scan_batch_entries = 512;
+  std::vector<std::unique_ptr<Iterator>> iters;
+  for (int i = 0; i < 10; ++i) {
+    iters.emplace_back(db_->NewIterator(read));
+    iters.back()->SeekToFirst();
+    ASSERT_TRUE(iters.back()->Valid());
+  }
+  for (int i = 0; i < 9; ++i) {
+    iters[i]->Next();
+    ASSERT_TRUE(iters[i]->Valid());
+    ASSERT_EQ(iters[i]->value(), value);
+    std::string path;
+    ASSERT_OK(iters[i]->GetProperty("rocksdb.iterator.blob-scan-path", &path));
+    ASSERT_EQ(path, i < 8 ? "sliding" : "native");
+  }
+  for (int i = 2; i < 100; ++i) {
+    iters[0]->Next();
+    ASSERT_TRUE(iters[0]->Valid());
+    ASSERT_EQ(iters[0]->key(), Key(i));
+  }
+  std::string telemetry;
+  ASSERT_OK(iters[0]->GetProperty("rocksdb.iterator.blob-scan-stats",
+                                 &telemetry));
+  ASSERT_EQ(telemetry.size(), 7 * sizeof(uint64_t));
+  ASSERT_LE(DecodeFixed64(telemetry.data() + 5 * sizeof(uint64_t)), 32);
+
+  iters[0].reset();
+  iters[1]->SeekToLast();  // Repositioning releases the old traversal.
+  iters[8]->SeekToFirst();
+  iters[8]->Next();
+  std::string path;
+  ASSERT_OK(iters[8]->GetProperty("rocksdb.iterator.blob-scan-path", &path));
+  ASSERT_EQ(path, "sliding");
+  ASSERT_TRUE(iters[8]->Valid());
+  ASSERT_EQ(iters[8]->key(), Key(1));
+  ASSERT_EQ(iters[8]->value(), value);
+}
+
 TEST_F(DBBlobBasicTest, GetBlob) {
   Options options = GetDefaultOptions();
   options.enable_blob_files = true;

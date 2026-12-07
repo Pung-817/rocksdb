@@ -735,7 +735,9 @@ void BlobFileReader::MultiGetBlob(
       return 0;
     }
     Slice record_slice(window.result.data() + pos, record.length);
-    if (read_options.verify_checksums) {
+    const bool defer_checksum =
+        req.batch_read != nullptr && req.batch_read->defer_checksum;
+    if (read_options.verify_checksums && !defer_checksum) {
       *req.status = VerifyBlob(record_slice, *req.user_key, req.len);
       if (!req.status->ok()) {
         return 0;
@@ -747,6 +749,9 @@ void BlobFileReader::MultiGetBlob(
       req.batch_read->storage = storage;
       req.batch_read->payload = value_slice;
       req.batch_read->bytes_read = record.length;
+      if (read_options.verify_checksums && defer_checksum) {
+        req.batch_read->unverified_record = record_slice;
+      }
     } else {
       *req.status =
           UncompressBlobIfNeeded(value_slice, compression_type_, allocator,

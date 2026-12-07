@@ -937,6 +937,8 @@ class Version {
   Status FinishBlobRead(const ReadOptions& read_options, BlobBatchRead* read,
                         PinnableSlice* value) const;
   bool HasBlobCache() const;
+  size_t EnterBlobScan() const;
+  void LeaveBlobScan() const;
 
   void MultiGetBlob(const ReadOptions& read_options, MultiGetRange& range,
                     std::unordered_map<uint64_t, BlobReadContexts>& blob_ctxs);
@@ -1699,6 +1701,9 @@ class VersionSet {
   ErrorHandler* const error_handler_;
 
  private:
+  friend class Version;
+  std::atomic<size_t> active_blob_scans_{0};
+
   // REQUIRES db mutex at beginning. may release and re-acquire db mutex
   Status ProcessManifestWrites(std::deque<ManifestWriter>& writers,
                                InstrumentedMutex* mu,

@@ -15,6 +15,7 @@
 #include <string>
 
 #include "db/blob/batch_blob_reader.h"
+#include "db/blob/blob_file_reader.h"
 #include "db/dbformat.h"
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
@@ -92,10 +93,44 @@ struct DBIter::BlobScanBatch {
   }
 
   void ResetWindow() {
+    delivered = 0;
     window = mode == ReadOptions::BlobScanBatchMode::kFixed ||
                      !BlobScanStudy::Get().progressive_window
-                 ? capacity
-                 : std::min<size_t>(4, capacity);
+                 ? window_limit
+                 : std::min<size_t>(4, window_limit);
+  }
+
+  bool IsShortUnboundedScan() const {
+    return !options.iterate_upper_bound && delivered < 128 &&
+           BlobScanStudy::Get().progressive_window;
+  }
+
+  void SelectPath() {
+    if (!options.blob_scan_hybrid ||
+        mode != ReadOptions::BlobScanBatchMode::kSliding || participating) {
+      return;
+    }
+    const size_t active_scans = version->EnterBlobScan();
+    participating = true;
+    use_batch = active_scans <= 8;
+    window_limit =
+        active_scans <= 4 ? capacity : std::min<size_t>(capacity, 192);
+    ResetWindow();
+  }
+
+  void LeaveScan() {
+    if (participating) {
+      version->LeaveBlobScan();
+      participating = false;
+    }
+  }
+
+  void GrowSlidingWindow() {
+    // Require actual consumption before advancing past the short-scan window.
+    const size_t limit = IsShortUnboundedScan()
+                             ? std::min<size_t>(32, window_limit)
+                             : window_limit;
+    window = std::min(limit, 2 * window);
   }
 
   static void Complete(void* arg) {
@@ -235,6 +270,10 @@ struct DBIter::BlobScanBatch {
   const ReadOptions options;
   const ReadOptions::BlobScanBatchMode mode;
   const size_t capacity;
+  size_t window_limit = capacity;
+  size_t delivered = 0;
+  bool participating = false;
+  bool use_batch = true;
   const size_t budget;
   const bool use_decode_buffers;
   const size_t decode_limit;
@@ -370,6 +409,11 @@ Status DBIter::GetProperty(std::string prop_name, std::string* prop) {
   } else if (prop_name == "rocksdb.iterator.write-time") {
     PutFixed64(prop, saved_write_unix_time_);
     return Status::OK();
+  } else if (prop_name == "rocksdb.iterator.blob-scan-path") {
+    *prop = blob_scan_ && blob_scan_->use_batch && blob_scan_->peak_queued > 0
+                ? "sliding"
+                : "native";
+    return Status::OK();
   } else if (prop_name == "rocksdb.iterator.blob-scan-stats" && blob_scan_) {
     const auto& batch = *blob_scan_;
     prop->clear();
@@ -402,10 +446,13 @@ void DBIter::Next() {
 
   PERF_COUNTER_ADD(iter_next_count, 1);
   PERF_CPU_TIMER_GUARD(iter_next_cpu_nanos, clock_);
-  const bool batch =
+  const bool batch_candidate =
       blob_scan_ &&
       (has_blob_scan_output_ ||
        (is_blob_ && direction_ == kForward && !current_entry_is_merged_));
+  if (batch_candidate) {
+    blob_scan_->SelectPath();
+  }
   ReleaseTempPinnedData();
   ResetBlobValue();
   ResetValueAndColumns();
@@ -413,7 +460,7 @@ void DBIter::Next() {
   local_stats_.skip_count_--;
   num_internal_keys_skipped_ = 0;
 
-  if (batch) {
+  if (batch_candidate && blob_scan_->use_batch) {
     if (blob_scan_->mode == ReadOptions::BlobScanBatchMode::kSliding) {
       NextSlidingBlobScan();
     } else {
@@ -421,6 +468,9 @@ void DBIter::Next() {
     }
   } else {
     AdvanceToNextEntry();
+  }
+  if (!valid_ && blob_scan_) {
+    blob_scan_->LeaveScan();
   }
 
   local_stats_.next_count_++;
@@ -492,6 +542,10 @@ void DBIter::ResetBlobScan() {
     batch.end_status = Status::OK();
     batch.resume = BlobScanBatch::Resume::kAdvance;
     blob_scan_key_ = Slice(nullptr, 0);
+    batch.LeaveScan();
+    batch.window_limit = batch.capacity;
+    batch.use_batch = true;
+    batch.peak_queued = 0;
     batch.ResetWindow();
     has_blob_scan_output_ = false;
   }
@@ -631,6 +685,9 @@ void DBIter::RefillSlidingBlobScan() {
   }
   auto submission = std::make_shared<BlobScanBatch::Submission>(&batch);
   std::vector<BlobBatchRead*> reads;
+  const bool defer_short_checksum =
+      batch.IsShortUnboundedScan() &&
+      batch.options.blob_scan_decode != ReadOptions::BlobScanDecode::kWorker;
   const size_t target = batch.window - batch.queued;
   const size_t budget = batch.budget - 2 * batch.decode_limit;
   reads.reserve(std::min(
@@ -688,6 +745,7 @@ void DBIter::RefillSlidingBlobScan() {
       slot.owner = &batch;
       slot.blob = std::move(blob);
       slot.blob.key = slot.key;
+      slot.blob.defer_checksum = defer_short_checksum;
       slot.blob.on_ready = &BlobScanBatch::Complete;
       slot.blob.ready_arg = &slot;
       reads.push_back(&slot.blob);
@@ -717,6 +775,7 @@ void DBIter::RefillSlidingBlobScan() {
 void DBIter::NextSlidingBlobScan() {
   auto& batch = *blob_scan_;
   if (has_blob_scan_output_) {
+    ++batch.delivered;
     auto& submission = *batch.submissions.front();
     --batch.queued;
     if (batch.queued == 0 && blob_scan_key_.data() &&
@@ -741,7 +800,9 @@ void DBIter::NextSlidingBlobScan() {
         batch.resume_charge <= budget_available)) &&
       batch.queued <= batch.window - refill) {
     RefillSlidingBlobScan();
-    batch.window = std::min(batch.capacity, batch.window * 2);
+    if (BlobScanStudy::Get().progressive_window) {
+      batch.GrowSlidingWindow();
+    }
   }
   if (batch.submissions.empty()) {
     if (batch.resume == BlobScanBatch::Resume::kCurrent ||
@@ -771,6 +832,10 @@ void DBIter::DeliverBlobScanEntry(Slice key, uint64_t write_time,
   }
   saved_write_unix_time_ = write_time;
   if (blob) {
+    if (!blob->unverified_record.empty()) {
+      blob->status = BlobFileReader::VerifyBlob(
+          blob->unverified_record, key, blob->index.size());
+    }
     Slice decoded;
     if (batch.use_decode_buffers) {
       if (blob->decoded) {
@@ -1318,6 +1383,8 @@ void DBIter::Prev() {
       valid_ = false;
       return;
     }
+  } else if (blob_scan_) {
+    blob_scan_->LeaveScan();
   }
   bool ok = true;
   if (direction_ == kForward) {

@@ -1751,6 +1751,10 @@ struct ReadOptions {
 
   enum class BlobScanBatchMode { kFixed, kProgressive, kRolling, kSliding };
   BlobScanBatchMode blob_scan_batch_mode = BlobScanBatchMode::kFixed;
+  // For kSliding, select the path using overlapping forward traversals in
+  // this DB. Native is selected above eight and the window is capped at 192
+  // above four. A traversal retains its choice until repositioned or closed.
+  bool blob_scan_hybrid = false;
   // Maximum entries per batch, or in flight for kSliding, up to 4096.
   size_t blob_scan_batch_entries = 32;
   // Per-iterator reservation for speculative Blob reads, including retained

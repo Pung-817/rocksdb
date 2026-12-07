@@ -68,6 +68,21 @@ TEST_F(DBBlobCorruptionTest, AdaptiveScanReportsCorruptionInKeyOrder) {
   it->Next();
   ASSERT_FALSE(it->Valid());
   ASSERT_TRUE(it->status().IsCorruption());
+
+  // Early speculative reads can defer validation, but a consumed corrupt
+  // record must still fail at the same position.
+  ro.blob_scan_batch_mode = ReadOptions::BlobScanBatchMode::kSliding;
+  it.reset(db_->NewIterator(ro));
+  it->SeekToFirst();
+  ASSERT_TRUE(it->Valid());
+  it->Next();
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(it->key(), Key(1));
+  ASSERT_EQ(it->value(), value);
+  ASSERT_OK(it->status());
+  it->Next();
+  ASSERT_FALSE(it->Valid());
+  ASSERT_TRUE(it->status().IsCorruption());
 }
 
 TEST_F(DBBlobCorruptionTest, VerifyWholeBlobFileChecksum) {

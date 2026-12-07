@@ -65,6 +65,7 @@ class BlobFileReader {
 
  private:
   friend class BlobSource;
+  friend class DBIter;
 
   BlobFileReader(std::unique_ptr<RandomAccessFileReader>&& file_reader,
                  uint64_t file_size, CompressionType compression_type,
