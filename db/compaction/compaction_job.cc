@@ -881,6 +881,19 @@ Status CompactionJob::Install(const MutableCFOptions& mutable_cf_options,
     io_status_ = versions_->io_status();
   }
 
+  for (const auto& sub : compact_->sub_compact_states) {
+    const auto& r = sub.blob_run_repair_stats;
+    ROCKS_LOG_BUFFER(
+        log_buffer_, "RUN_REPAIR %d %u %s %d %" PRIu64 " %" PRIu64 " %" PRIu64
+        " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+        " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64,
+        job_id_, sub.sub_job_id, r.gate, status.ok(), r.hidden, r.selected,
+        r.native, r.batches, r.repair_written, r.repair_bytes, r.native_written,
+        r.native_bytes, status.ok() ? r.repair_written : 0,
+        status.ok() ? r.repair_bytes : 0, status.ok() ? r.native_written : 0,
+        status.ok() ? r.native_bytes : 0);
+  }
+
   VersionStorageInfo::LevelSummaryStorage tmp;
   auto vstorage = cfd->current()->storage_info();
   const auto& stats = compaction_stats_.stats;
@@ -1305,6 +1318,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       sub_compact->compaction, compaction_filter, shutting_down_,
       db_options_.info_log, full_history_ts_low, preserve_time_min_seqno_,
       preclude_last_level_min_seqno_);
+  c_iter->SetBlobRunRepairJob(job_id_, sub_compact->sub_job_id);
   c_iter->ConfigureBlobGCReadBatch();
   c_iter->SeekToFirst();
 
@@ -1381,6 +1395,12 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       break;
     }
 #endif  // NDEBUG
+  }
+
+  sub_compact->blob_run_repair_stats = c_iter->GetBlobRunRepairStats();
+  const auto& repair_stats = sub_compact->blob_run_repair_stats;
+  if (status.ok() && repair_stats.selected > repair_stats.hidden / 4) {
+    status = Status::Corruption("Blob run repair exceeded per-iterator budget");
   }
 
   // This number may not be accurate when CompactionIterator was created

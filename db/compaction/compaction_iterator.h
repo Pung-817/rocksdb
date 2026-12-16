@@ -24,6 +24,14 @@ namespace ROCKSDB_NAMESPACE {
 
 class BlobFileBuilder;
 class BlobFetcher;
+class BlobRunRepair;
+
+struct BlobRunRepairStats {
+  const char* gate = "off";
+  uint64_t hidden = 0, selected = 0, native = 0, batches = 0;
+  uint64_t repair_written = 0, repair_bytes = 0;
+  uint64_t native_written = 0, native_bytes = 0;
+};
 class PrefetchBufferCollection;
 
 // A wrapper of internal iterator whose purpose is to count how
@@ -242,6 +250,11 @@ class CompactionIterator {
 
   void ResetRecordCounts();
   void ConfigureBlobGCReadBatch();
+  void SetBlobRunRepairJob(int job, uint32_t sub) {
+    blob_repair_job_ = job;
+    blob_repair_sub_ = sub;
+  }
+  BlobRunRepairStats GetBlobRunRepairStats() const;
 
   // Seek to the beginning of the compaction iterator output.
   //
@@ -326,6 +339,7 @@ class CompactionIterator {
   // Note: the stacked BlobDB implementation's compaction filter based GC
   // algorithm is also called from here.
   void GarbageCollectBlobIfNeeded();
+  void RecordBlobRepairWrite(bool repair, const Slice& index, size_t key_size);
 
   // Invoke compaction filter if needed.
   // Return true on success, false on failures (e.g.: kIOError).
@@ -485,6 +499,11 @@ class CompactionIterator {
   uint64_t blob_garbage_collection_cutoff_file_number_;
 
   std::unique_ptr<BlobFetcher> blob_fetcher_;
+  std::unique_ptr<BlobRunRepair> blob_run_repair_;
+  BlobRunRepairStats blob_repair_stats_;
+  int blob_repair_job_ = 0;
+  uint32_t blob_repair_sub_ = 0;
+  bool blob_repair_staged_ = false;
   std::unique_ptr<PrefetchBufferCollection> prefetch_buffers_;
 
   struct BlobGCOutput {

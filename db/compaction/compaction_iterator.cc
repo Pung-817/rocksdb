@@ -5,6 +5,7 @@
 
 #include "db/compaction/compaction_iterator.h"
 
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -13,6 +14,7 @@
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_builder.h"
 #include "db/blob/blob_index.h"
+#include "db/blob/blob_run_repair.h"
 #include "db/blob/prefetch_buffer_collection.h"
 #include "db/snapshot_checker.h"
 #include "db/wide/wide_column_serialization.h"
@@ -33,6 +35,7 @@ struct CompactionIterator::BlobGCReadBatch {
     BlobBatchRead read;
     BlobGCOutput output;
     bool relocate = false;
+    bool repair = false;
   };
 
   enum class Resume { kAdvance, kPrepare, kReady };
@@ -181,6 +184,31 @@ CompactionIterator::CompactionIterator(
   // The default `merge_until_status_` does not need to be checked since it is
   // overwritten as soon as `MergeUntil()` is called
   merge_until_status_.PermitUncheckedError();
+  const char* configured = std::getenv("ROCKSDB_BLOB_RUN_REPAIR");
+  const Slice mode = configured ? Slice(configured) : Slice();
+  if (mode == "sequential" || mode == "coalesce") {
+    const Compaction* real =
+        compaction_ ? compaction_->real_compaction() : nullptr;
+    if (!real || !bottommost_level_) {
+      blob_repair_stats_.gate = "not_bottommost";
+    } else if (!snapshots_->empty() || snapshot_checker_ || timestamp_size_ ||
+               compaction_filter_) {
+      blob_repair_stats_.gate = "visibility_or_filter";
+    } else {
+      const auto* options = real->mutable_cf_options();
+      if (!options || !blob_file_builder_ || !blob_fetcher_ ||
+          !compaction_->enable_blob_garbage_collection() ||
+          options->min_blob_size > 1024 ||
+          options->blob_compression_type != kNoCompression) {
+        blob_repair_stats_.gate = "blob_configuration";
+      } else {
+        blob_repair_stats_.gate = "enabled";
+        blob_run_repair_ = std::make_unique<BlobRunRepair>(
+            mode == "sequential" ? BlobRunRepair::Mode::kSequential
+                                 : BlobRunRepair::Mode::kCoalesce);
+      }
+    }
+  }
   TEST_SYNC_POINT_CALLBACK("CompactionIterator:AfterInit", compaction_.get());
 }
 
@@ -378,6 +406,7 @@ void CompactionIterator::FillBlobGCBatch(bool background) {
     entry.output.ikey.user_key = ExtractUserKey(entry.internal_key);
     if (batch.relocate) {
       entry.relocate = true;
+      entry.repair = blob_repair_staged_;
       entry.read.key = entry.output.ikey.user_key;
       entry.read.index = *batch.relocate;
       batch.relocate.reset();
@@ -473,6 +502,39 @@ void CompactionIterator::MaterializeBlobGCOutput() {
     gc_output_->value = batch.value;
   } else {
     gc_output_->value = batch.new_index;
+    RecordBlobRepairWrite(entry.repair, batch.new_index, entry.read.key.size());
+  }
+}
+
+BlobRunRepairStats CompactionIterator::GetBlobRunRepairStats() const {
+  auto stats = blob_repair_stats_;
+  if (blob_run_repair_) {
+    stats.hidden = blob_run_repair_->hidden;
+    stats.selected = blob_run_repair_->selected;
+    stats.batches = blob_run_repair_->batches;
+    assert(stats.native == blob_run_repair_->native);
+  }
+  return stats;
+}
+
+void CompactionIterator::RecordBlobRepairWrite(bool repair, const Slice& index,
+                                              size_t key_size) {
+  BlobIndex dest;
+  const Status s = dest.DecodeFrom(index);
+  if (!s.ok()) {
+    return;
+  }
+  const uint64_t bytes =
+      dest.size() + BlobLogRecord::CalculateAdjustmentForRecordHeader(key_size);
+  if (repair) {
+    ++blob_repair_stats_.repair_written;
+    blob_repair_stats_.repair_bytes += bytes;
+    ROCKS_LOG_INFO(info_log_, "RUN_REPAIR_RECORD %d %u %" PRIu64 " %" PRIu64
+                   " %" PRIu64, blob_repair_job_, blob_repair_sub_,
+                   dest.file_number(), dest.offset(), dest.size());
+  } else {
+    ++blob_repair_stats_.native_written;
+    blob_repair_stats_.native_bytes += bytes;
   }
 }
 
@@ -1154,6 +1216,14 @@ void CompactionIterator::NextFromInput() {
         assert(false);
       }
 
+      if (blob_run_repair_ && ikey_.type == kTypeBlobIndex) {
+        BlobIndex hidden_index;
+        status_ = hidden_index.DecodeFrom(value_);
+        if (!status_.ok()) {
+          return;
+        }
+        blob_run_repair_->ObserveHidden(hidden_index);
+      }
       ++iter_stats_.num_record_drop_hidden;  // rule (A)
       AdvanceInputIter();
     } else if (compaction_ != nullptr &&
@@ -1436,13 +1506,18 @@ void CompactionIterator::GarbageCollectBlobIfNeeded() {
       }
     }
 
-    if (blob_index.file_number() >=
-        blob_garbage_collection_cutoff_file_number_) {
+    const bool mandatory_gc =
+        blob_index.file_number() < blob_garbage_collection_cutoff_file_number_;
+    const bool repair =
+        blob_run_repair_ && blob_run_repair_->Select(blob_index, mandatory_gc);
+    if (mandatory_gc) ++blob_repair_stats_.native;
+    if (!mandatory_gc && !repair) {
       return;
     }
 
     if (blob_gc_batch_) {
       blob_gc_batch_->relocate = blob_index;
+      blob_repair_staged_ = repair;
       return;
     }
 
@@ -1473,6 +1548,7 @@ void CompactionIterator::GarbageCollectBlobIfNeeded() {
     value_ = blob_value_;
 
     if (ExtractLargeValueIfNeededImpl()) {
+      RecordBlobRepairWrite(repair, value_, user_key().size());
       return;
     }
 
@@ -1566,6 +1642,9 @@ void CompactionIterator::PrepareOutput() {
     blob_gc_batch_->relocate.reset();
   }
   if (Valid()) {
+    if (blob_run_repair_ && (is_range_del_ || ikey_.type != kTypeBlobIndex)) {
+      blob_run_repair_->ResetHistory();
+    }
     if (LIKELY(!is_range_del_)) {
       if (ikey_.type == kTypeValue) {
         ExtractLargeValueIfNeeded();

@@ -68,6 +68,7 @@ class SubcompactionState {
 
   // compaction job stats for this sub-compaction
   CompactionJobStats compaction_job_stats;
+  BlobRunRepairStats blob_run_repair_stats;
 
   // sub-compaction job id, which is used to identify different sub-compaction
   // within the same compaction job.
@@ -148,6 +149,7 @@ class SubcompactionState {
         notify_on_subcompaction_completion(
             state.notify_on_subcompaction_completion),
         compaction_job_stats(std::move(state.compaction_job_stats)),
+        blob_run_repair_stats(state.blob_run_repair_stats),
         sub_job_id(state.sub_job_id),
         compaction_outputs_(std::move(state.compaction_outputs_)),
         penultimate_level_outputs_(std::move(state.penultimate_level_outputs_)),

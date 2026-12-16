@@ -3,7 +3,11 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <cstdlib>
+#include <optional>
+
 #include "db/blob/blob_index.h"
+#include "db/blob/blob_run_repair.h"
 #include "db/blob/blob_log_format.h"
 #include "db/db_test_util.h"
 #include "port/stack_trace.h"
@@ -32,6 +36,152 @@ class DBBlobCompactionTest : public DBTestBase {
 };
 
 namespace {
+BlobIndex RepairIndex(uint64_t file) {
+  std::string raw;
+  BlobIndex::EncodeBlob(&raw, file, 78, 1024, kNoCompression);
+  BlobIndex index;
+  EXPECT_OK(index.DecodeFrom(raw));
+  return index;
+}
+
+void RepairHidden(BlobRunRepair& repair, size_t n) {
+  const auto index = RepairIndex(1);
+  while (n-- != 0) repair.ObserveHidden(index);
+}
+
+TEST(BlobRunRepairTest, NoCredit) {
+  BlobRunRepair repair(BlobRunRepair::Mode::kCoalesce);
+  for (int i = 0; i < 128; ++i) EXPECT_FALSE(repair.Select(RepairIndex(1+i%4/3), false));
+  EXPECT_EQ(0, repair.selected);
+}
+
+TEST(BlobRunRepairTest, CreditCapsSelection) {
+  BlobRunRepair repair(BlobRunRepair::Mode::kSequential);
+  RepairHidden(repair, 512);
+  for (int i = 0; i < 320; ++i) repair.Select(RepairIndex(1+i%4/3), false);
+  EXPECT_EQ(128, repair.selected);
+}
+
+TEST(BlobRunRepairTest, OneFileDoesNotStart) {
+  BlobRunRepair repair(BlobRunRepair::Mode::kSequential);
+  RepairHidden(repair, 512);
+  for (int i = 0; i < 96; ++i) EXPECT_FALSE(repair.Select(RepairIndex(1), false));
+  EXPECT_EQ(0, repair.batches);
+}
+
+TEST(BlobRunRepairTest, EvenSplitDoesNotStart) {
+  BlobRunRepair repair(BlobRunRepair::Mode::kSequential);
+  RepairHidden(repair, 512);
+  for (int i = 0; i < 96; ++i) EXPECT_FALSE(repair.Select(RepairIndex(1+i%2), false));
+  EXPECT_EQ(0, repair.batches);
+}
+
+TEST(BlobRunRepairTest, CoalesceMovesMinorityOnly) {
+  BlobRunRepair repair(BlobRunRepair::Mode::kCoalesce);
+  RepairHidden(repair, 512);
+  for (int i = 0; i < 96; ++i) {
+    const bool minority = i%4 == 3;
+    EXPECT_EQ(i >= 31 && minority, repair.Select(RepairIndex(minority ? 2 : 1), false));
+  }
+  EXPECT_EQ(17, repair.selected);
+}
+
+TEST(BlobRunRepairTest, MandatoryGCDoesNotSpendCredit) {
+  BlobRunRepair repair(BlobRunRepair::Mode::kSequential);
+  RepairHidden(repair, 512);
+  for (int i = 0; i < 180; ++i) EXPECT_FALSE(repair.Select(RepairIndex(1), true));
+  EXPECT_EQ(180, repair.native);
+  EXPECT_EQ(0, repair.selected);
+  for (int i = 0; i < 240; ++i) repair.Select(RepairIndex(1+i%4/3), false);
+  EXPECT_EQ(128, repair.selected);
+}
+
+#ifndef OS_WIN
+TEST_F(DBBlobCompactionTest, BlobRunRepairSnapshotDeleteUpdateReopen) {
+  class ScopedMode {
+   public:
+    ScopedMode() {
+      const char* old = std::getenv("ROCKSDB_BLOB_RUN_REPAIR");
+      if (old) previous_ = old;
+      EXPECT_EQ(0, setenv("ROCKSDB_BLOB_RUN_REPAIR", "coalesce", 1));
+    }
+    ~ScopedMode() {
+      if (previous_) {
+        setenv("ROCKSDB_BLOB_RUN_REPAIR", previous_->c_str(), 1);
+      } else {
+        unsetenv("ROCKSDB_BLOB_RUN_REPAIR");
+      }
+    }
+   private:
+    std::optional<std::string> previous_;
+  } mode;
+  Options options = CurrentOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 1024;
+  options.enable_blob_garbage_collection = true;
+  options.blob_garbage_collection_age_cutoff = 1;
+  options.compression = kNoCompression;
+  DestroyAndReopen(options);
+  const std::string before(1024, 'a'), after(1024, 'b');
+  ASSERT_OK(Put("keep", before));
+  ASSERT_OK(Put("gone", before));
+  ASSERT_OK(Flush());
+  const auto* snapshot = db_->GetSnapshot();
+  ASSERT_OK(Put("keep", after));
+  ASSERT_OK(Delete("gone"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  ASSERT_EQ(before, Get("keep", snapshot));
+  ASSERT_EQ(before, Get("gone", snapshot));
+  ASSERT_EQ(after, Get("keep"));
+  ASSERT_EQ("NOT_FOUND", Get("gone"));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  Reopen(options);
+  ASSERT_EQ(after, Get("keep"));
+  ASSERT_EQ("NOT_FOUND", Get("gone"));
+}
+
+TEST_F(DBBlobCompactionTest, BlobRunRepairInstallsSelectedRecords) {
+  const char* old = std::getenv("ROCKSDB_BLOB_RUN_REPAIR");
+  const std::optional<std::string> previous =
+      old ? std::optional<std::string>(old) : std::nullopt;
+  struct RestoreMode {
+    const std::optional<std::string>& previous;
+    ~RestoreMode() {
+      if (previous) setenv("ROCKSDB_BLOB_RUN_REPAIR", previous->c_str(), 1);
+      else unsetenv("ROCKSDB_BLOB_RUN_REPAIR");
+    }
+  } restore{previous};
+  ASSERT_EQ(0, setenv("ROCKSDB_BLOB_RUN_REPAIR", "coalesce", 1));
+  Options options = CurrentOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 1024;
+  options.enable_blob_garbage_collection = true;
+  options.blob_garbage_collection_age_cutoff = 0.0;
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+  const std::string before(1024, 'a'), after(1024, 'b');
+  constexpr int count = 4096;
+  for (int i = 0; i < count; ++i) ASSERT_OK(Put(Key(i), before));
+  ASSERT_OK(Flush());
+  for (int i = 0; i < count; i += 4) ASSERT_OK(Put(Key(i), after));
+  ASSERT_OK(Flush());
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  ASSERT_GT(options.statistics->getTickerCount(BLOB_DB_GC_NUM_KEYS_RELOCATED), 0);
+  Reopen(options);
+  for (int i = 0; i < count; ++i) {
+    ASSERT_EQ(i % 4 == 0 ? after : before, Get(Key(i)));
+  }
+}
+#endif
+
 
 class FilterByKeyLength : public CompactionFilter {
  public:
